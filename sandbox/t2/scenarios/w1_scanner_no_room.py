@@ -46,6 +46,8 @@ WHAT IT ASSERTS, and what it only records:
 1x. The reboot-free path is the point: this fault needs no reboot, only a full
 pack, which is also the thing the restart burst was wrongly credited with.
 """
+import re
+
 NAME = "w1_scanner_no_room"
 
 ZONE = {"x1": 1920, "z1": -2624, "x2": 1920, "z2": -2624, "minerCount": 1}
@@ -114,6 +116,29 @@ def steps(ctx):
     if not fully:
         return
 
+    # LATE JOINERS. Run b staged the four miners /state showed and the job went
+    # to node_178, which registered 8.5 minutes AFTER that snapshot and so was
+    # never staged. The dispatcher picks whoever it likes; the scenario has to
+    # cover whoever can be picked, so the roster is re-read here and anything new
+    # is staged before the order goes out.
+    late = [c for c in sorted(int(n.replace("node_", ""))
+                              for n, t in (ctx.state().get("turtles") or {}).items()
+                              if isinstance(t, dict) and (t.get("role") or "").upper() == "MINER"
+                              and n.replace("node_", "").isdigit())
+            if c not in fully]
+    for cid in late:
+        got_here = 0
+        for lua in range(MINE_LUA_FIRST, MINE_LUA_LAST + 1):
+            try:
+                if FILL_ITEM.split(":")[-1] in str(c.set_slot(cid, lua - 1, FILL_ITEM, 1)):
+                    got_here += 1
+            except Exception as e:  # noqa: BLE001
+                ctx.note("late node_%d slot %d refused: %s" % (cid, lua, e))
+        ctx.note("LATE JOINER node_%d: %d of %d payload slots staged" % (cid, got_here, per))
+        if got_here == per:
+            fully.append(cid)
+    ctx.note("staged in full before dispatch: %s" % sorted(fully))
+
     base = {k: len(ctx.log_lines(k)) for k in
             (NEEDS_HANDS, SCAN_REFUSED, SCAN_DROPPED, SCAN_SUCKED, SCAN_LOST, SCANNING, LEFT_PLACED)}
     ctx.dispatch("ORDER_MINE", ZONE)
@@ -121,11 +146,13 @@ def steps(ctx):
     # ---- ANCHOR: it reached a scan level, so the pickup was reached ----
     scanned = ctx.wait_until(lambda: len(ctx.log_lines(SCANNING)) > base[SCANNING], 2 * 3600)
     rows = ctx.log_lines(SCANNING)[base[SCANNING]:]
+    # node_178#39, NOT node_178: the log column carries a sequence number, so
+    # requiring the text after "node_" to be all digits matched nothing and the
+    # check reported "from []". Found by reading the log by hand in run b.
     who = set()
     for l in rows:
-        for tok in l.split():
-            if tok.startswith("node_") and tok[5:].isdigit():
-                who.add(int(tok[5:]))
+        for m in re.finditer(r"node_(\d+)", l):
+            who.add(int(m.group(1)))
     ctx.note("miners that reached a scan level: %s" % sorted(who))
     # NAMED, and required to be a STAGED miner. The first run passed this check
     # on node_183 while node_179 was the one staged, so it proved nothing.
