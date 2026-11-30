@@ -472,7 +472,13 @@ local function routeMsg(raw)
                     log(string.format("Replaced stale queue entry for %s with new job %s",
                         msg.from, tostring(p.jobId)))
                 end
-                -- same turtle + same jobId already queued: no-op
+                -- Already in line: it is told so, with its place, so a delivery waiting at its
+                -- destination knows it is queued and does not time out (T2 w3-track-170-a,
+                -- 2026-11-25; the user's approval, this fix only).
+                sendToServer(proto.MSG.WAREHOUSE_QUEUED, msg.from, {
+                    jobId = queue[existingIdx].jobId, position = existingIdx,
+                    chests = queue[existingIdx].chestsNeeded,
+                })
             elseif not (current and current.turtleId == msg.from and current.jobId == p.jobId) then
                 local n = chestsNeeded(p.items)
                 table.insert(queue, {
@@ -564,8 +570,35 @@ local function tick()
             })
             log("CHESTS_READY sent — waiting for CHESTS_PLACED")
             enterState(S.WAIT_PLACED)
-        elseif now - stateTs > CFG.arrivalTimeout * 1000 then
-            abortCurrent("arrival timeout (>" .. CFG.arrivalTimeout .. "s)")
+        else
+            -- AN ARRIVED DELIVERY IS NOT KEPT WAITING ON ONE STILL TRAVELLING (T2 w3-track-170-a,
+            -- 2026-11-25; the user's approval, this fix only). The warehouse sat in WAIT_ARRIVE for
+            -- node_214 over 5 min while node_220 and node_221, queued behind it, waited at their
+            -- destinations until their 600 s ran out. A queued delivery whose arrival is here is
+            -- served first; the one still travelling keeps the head of the line.
+            local bucket = inbox[proto.MSG.DELIVERY_ARRIVED] or {}
+            local takeIdx
+            for qi, e in ipairs(queue) do
+                for _, m in ipairs(bucket) do
+                    local mj = type(m.payload) == "table" and m.payload.jobId or nil
+                    if m.from == e.turtleId and (mj == nil or mj == e.jobId) then takeIdx = qi; break end
+                end
+                if takeIdx then break end
+            end
+            if takeIdx then
+                local arrived = table.remove(queue, takeIdx)
+                table.insert(queue, 1, current)
+                log(string.format("Serving %s first (job %s): it has arrived, %s is still travelling",
+                    arrived.turtleId, tostring(arrived.jobId), current.turtleId))
+                current = arrived
+                sendToServer(proto.MSG.WAREHOUSE_QUEUED, current.turtleId, {
+                    jobId = current.jobId, position = 0, chests = current.chestsNeeded,
+                })
+                broadcastQueuePositions()
+                enterState(S.WAIT_ARRIVE)
+            elseif now - stateTs > CFG.arrivalTimeout * 1000 then
+                abortCurrent("arrival timeout (>" .. CFG.arrivalTimeout .. "s)")
+            end
         end
 
     -- ── WAIT_PLACED: chests loaded, turtle placing them ───────────────────────
@@ -1060,6 +1093,9 @@ if _G.__CC_WAREHOUSE_TEST then
         PROBE_BACKOFF_MS = PROBE_BACKOFF_MS,
         modemForTest    = function() return modem end,
         serveForTest    = function(entry) current = entry; enterState(S.WAIT_ARRIVE) end,
+        tickForTest     = function() return tick() end,
+        currentForTest  = function() return current end,
+        queueForTest    = function() return queue end,
     }
 end
 

@@ -451,6 +451,9 @@ local ok, err = pcall(base.run, function(job)
             local pos = msg.payload.position or "?"
             print(string.format("[WH] Queue position: %s", tostring(pos)))
             base.sendProgress("Queue position: " .. tostring(pos))
+            -- In line, the warehouse says: not a reason to give up (T2 w3-track-170-a: two deliveries
+            -- queued 4th and 5th timed out at their destinations). Its wait starts again.
+            deadline = os.epoch("utc") / 1000 + 600
         elseif msg.type == proto.MSG.CHESTS_READY then
             chestCount  = msg.payload.count or 1
             chestsReady = true

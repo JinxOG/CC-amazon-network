@@ -671,6 +671,45 @@ return {
     -- The same run: the sweep a server abort did tied the warehouse up while the job's
     -- next holder asked for it, and that ITEM_REQUEST was lost. Waiting for a turtle to
     -- arrive, nothing has been loaded into the ender chest yet: there is nothing to sweep.
+    -- T2 w3-track-170-a (2026-11-25): the warehouse served one delivery at a time in queue order and sat in
+    -- WAIT_ARRIVE for node_214 for over 5 min while it travelled; node_220 and node_221, queued 4th and 5th, were
+    -- already at their destinations and their 600 s waits ran out (warehouse_chest_timeout). A queued delivery that
+    -- has ARRIVED is served before the one still travelling, which keeps the head of the line (the user's approval,
+    -- 2026-11-24, this fix only).
+    ["a queued delivery that has arrived is served before one still travelling"] = function(assert_eq)
+        local W = fresh(fakeRS(), fakeChest({}))
+        local proto = require("protocol")
+        local function req(from, job) W.routeMsg(proto.encode(proto.MSG.ITEM_REQUEST, from, "warehouse", { jobId = job, items = {} })) end
+        req("node_214", "job_250"); W.tickForTest()
+        req("node_220", "job_254"); req("node_221", "job_255")
+        local before = W.currentForTest()
+        W.routeMsg(proto.encode(proto.MSG.DELIVERY_ARRIVED, "node_221", "warehouse", { jobId = "job_255", items = {} }))
+        W.tickForTest()
+        local cur, q = W.currentForTest(), W.queueForTest()
+        assert_eq(before and before.turtleId, "node_214", "node_214 was being waited for")
+        assert_eq(cur and cur.turtleId, "node_221", "the one that has arrived is served")
+        assert_eq(q[1] and q[1].turtleId, "node_214", "the one still travelling keeps the head of the line")
+        assert_eq(q[2] and q[2].turtleId, "node_220", "and the rest keep their order")
+    end,
+
+    ["a queued delivery that pings on arrival is told it is in line"] = function(assert_eq)
+        local sent = {}
+        local W = fresh(fakeRS(), fakeChest({}))
+        local proto = require("protocol")
+        W.modemForTest().transmit = function(ch, rr, body) sent[#sent + 1] = textutils.unserialise(body) or body end
+        local function req(from, job) W.routeMsg(proto.encode(proto.MSG.ITEM_REQUEST, from, "warehouse", { jobId = job, items = {} })) end
+        req("node_214", "job_250"); W.tickForTest()
+        req("node_220", "job_254")
+        sent = {}
+        W.routeMsg(proto.encode(proto.MSG.DELIVERY_ARRIVED, "node_220", "warehouse", { jobId = "job_254", items = {} }))
+        local told = false
+        for _, m in ipairs(sent) do
+            if type(m) == "table" and m.type == proto.MSG.WAREHOUSE_QUEUED and m.to == "node_220"
+               and m.payload.jobId == "job_254" and (m.payload.position or 0) >= 1 then told = true end
+        end
+        assert_eq(told, true, "WAREHOUSE_QUEUED with its place (" .. #sent .. " sent)")
+    end,
+
     ["a server abort of a job still waiting for its turtle does not touch the ender chest"] = function(assert_eq)
         local listed = 0
         local W = fresh(fakeRS(), { list = function() listed = listed + 1; return {} end })
