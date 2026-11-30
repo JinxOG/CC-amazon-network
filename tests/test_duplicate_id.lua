@@ -142,6 +142,42 @@ return {
         assert_eq(tostring(again):find("^duplicate_id") ~= nil, true, "a later duplicate is caught again (" .. tostring(again) .. ")")
     end,
 
+    -- w3-duplicate-id-c (2026-11-25): a copy in boot recovery never read the one PARK (no control loop reading
+    -- messages). Like the cancel re-send, the server repeats PARK whenever it hears from an id it has parked as a
+    -- duplicate, at most every 30 s (Head Engineer).
+    ["a parked duplicate that is heard again is told PARK again"] = function(assert_eq)
+        local T, at, restore = server()
+        for k = 0, 9 do
+            at(k * 600); T.registry.dupCheck(msg(21 + k, A))
+            at(k * 600 + 50); T.registry.dupCheck(msg(11 + k, B))
+        end
+        T.sent = {}
+        at(40000); T.registry.dupCheck(msg(60, A))
+        local first = sent(T, proto.MSG.PARK)
+        at(50000); T.registry.dupCheck(msg(30, B))
+        local within = sent(T, proto.MSG.PARK)
+        at(80000); T.registry.dupCheck(msg(31, B))
+        local later = sent(T, proto.MSG.PARK)
+        restore()
+        assert_eq(first, 1, "heard again: PARK again (" .. first .. ")")
+        assert_eq(within, 1, "not again within 30 s (" .. within .. ")")
+        assert_eq(later, 2, "and again 30 s on (" .. later .. ")")
+    end,
+
+    ["a released id is not told PARK again"] = function(assert_eq)
+        local T, at, restore = server()
+        for k = 0, 9 do
+            at(k * 600); T.registry.dupCheck(msg(21 + k, A))
+            at(k * 600 + 50); T.registry.dupCheck(msg(11 + k, B))
+        end
+        T.registry.release("node_9")
+        T.sent = {}
+        at(80000); T.registry.dupCheck(msg(60, A))
+        local n = sent(T, proto.MSG.PARK)
+        restore()
+        assert_eq(n, 0, "no PARK once released (" .. n .. ")")
+    end,
+
     ["a reboot starts the seq again, and is not a duplicate"] = function(assert_eq)
         local T, at, restore = server()
         for k = 0, 9 do at(k * 600); T.registry.dupCheck(msg(500 + k, A)) end

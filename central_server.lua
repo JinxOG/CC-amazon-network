@@ -3121,6 +3121,18 @@ function registry.dupCheck(msg)
     local id, seq = msg.from, tonumber(msg.seq)
     local t = state.registry[id or ""]
     if not t or not seq then return end
+    -- HEARD AGAIN, TOLD AGAIN (w3-duplicate-id-c, 2026-11-25; Head Engineer). A copy waiting in boot
+    -- recovery read nothing and never took the one PARK. Like a lost cancel, PARK is repeated whenever
+    -- the parked id is heard, at most every 30 s, until a person releases it.
+    if type(t.needsHands) == "string" and t.needsHands:find("^duplicate_id") then
+        state.parkResent = state.parkResent or {}
+        local nowP = os.epoch("utc")
+        if nowP - (state.parkResent[id] or 0) >= 30000 then
+            state.parkResent[id] = nowP
+            sendTo(id, proto.MSG.PARK, { reason = t.needsHands })
+        end
+        return
+    end
     state.dupTrack = state.dupTrack or {}
     local d, now = state.dupTrack[id], os.epoch("utc")
     local pos = type(msg.payload) == "table" and type(msg.payload.position) == "table" and msg.payload.position or nil
@@ -3163,6 +3175,8 @@ function registry.dupCheck(msg)
     t.needsHands = detail
     registry.hold(id, detail)    -- saved: it outlasts a server restart, until RELEASE_TURTLE
     sendTo(id, proto.MSG.PARK, { reason = detail })
+    state.parkResent = state.parkResent or {}
+    state.parkResent[id] = os.epoch("utc")
     proto.send(state.modem, proto.CH_ATC, proto.encode(proto.MSG.ATC_BAN, "server", "atc", { id = id, reason = detail }))
 end
 

@@ -25,6 +25,9 @@ local FUEL_PER_ITEM = {
 
 function M.install(opts)
     opts = opts or {}
+    -- Code that listens for events while it waits (turtle_base's napHeeding) sleeps instead under the stub,
+    -- where tests drive time through sleep(); a test of the listening itself asks for it.
+    _G.__CC_STUB = true
     local c = {
         inv      = opts.inv or {},
         equipped = opts.equipped or { left = nil, right = nil },

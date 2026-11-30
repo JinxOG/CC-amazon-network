@@ -366,6 +366,46 @@ return {
         assert_eq(ok and moved, true, "it dug through and moved (" .. tostring(moved) .. ")")
     end,
 
+    -- w3-duplicate-id-c: the copy waited in boot recovery (tryMove's blocked wait, no control loop) and a PARK that
+    -- came during a sleep was gone: sleep() drops every other event. A wait before the control loop naps HEEDING PARK
+    -- and UNPARK, and gives every other event back for whatever reads next (Head Engineer).
+    ["a nap before the control loop takes a PARK that comes during it, and gives every event back"] = function(assert_eq)
+        local base = fresh()
+        local proto = require("protocol")
+        base.setRunningForTest(false)
+        base.setIdForTest("node_9")
+        local park = proto.encode(proto.MSG.PARK, "server", base.getSelfId(), { reason = "duplicate_id: x" })
+        local other = proto.encode(proto.MSG.HOLE_READY, "node_5", base.getSelfId(), {})
+        local evs = { { "modem_message", "left", 1100, 1, other, 3 }, { "modem_message", "left", 1100, 1, park, 3 }, { "timer", 77 } }
+        local savedPull, savedStart, savedQueue = os.pullEvent, os.startTimer, os.queueEvent
+        local queued = {}
+        os.startTimer = function() return 77 end
+        os.pullEvent = function() return table.unpack(table.remove(evs, 1)) end
+        os.queueEvent = function(...) queued[#queued + 1] = { ... } end
+        base._napHeeding(2, true)
+        os.pullEvent, os.startTimer, os.queueEvent = savedPull, savedStart, savedQueue
+        assert_eq(base.isParkedForTest(), true, "parked")
+        assert_eq(#queued, 2, "both messages given back (" .. #queued .. ")")
+        assert_eq(queued[1][1] == "modem_message" and queued[1][5] == other, true, "in their order")
+    end,
+
+    ["a parked turtle napping before the control loop hears UNPARK"] = function(assert_eq)
+        local base = fresh()
+        local proto = require("protocol")
+        base.setRunningForTest(false)
+        base.setIdForTest("node_9")
+        base._firstSight(proto.encode(proto.MSG.PARK, "server", base.getSelfId(), { reason = "duplicate_id: x" }))
+        local unpark = proto.encode(proto.MSG.UNPARK, "server", base.getSelfId(), {})
+        local evs = { { "modem_message", "left", 1100, 1, unpark, 3 }, { "timer", 77 } }
+        local savedPull, savedStart, savedQueue = os.pullEvent, os.startTimer, os.queueEvent
+        os.startTimer = function() return 77 end
+        os.pullEvent = function() return table.unpack(table.remove(evs, 1)) end
+        os.queueEvent = function() end
+        base._napHeeding(2, true)
+        os.pullEvent, os.startTimer, os.queueEvent = savedPull, savedStart, savedQueue
+        assert_eq(base.isParkedForTest(), false, "moving again")
+    end,
+
     ["a turtle not told PARK moves"] = function(assert_eq)
         local base = fresh()
         local proto = require("protocol")

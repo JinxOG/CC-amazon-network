@@ -651,6 +651,41 @@ local function firstSight(msg)
     return true
 end
 base._firstSight   = firstSight
+
+-- A WAIT BEFORE THE CONTROL LOOP HEEDS PARK (w3-duplicate-id-c, 2026-11-25; Head Engineer). A copy
+-- waiting in boot recovery -- tryMove's blocked wait, no control loop -- never took the server's PARK:
+-- sleep() throws away every other event, a modem_message included. Before base.run this naps
+-- listening: a PARK or UNPARK from the server for this turtle is taken, and every other event is
+-- given back, in order, for whatever reads next. Once the control loop runs it is plain sleep: that
+-- loop reads every message, and giving events back to two coroutines would double them.
+local function napHeeding(secs, listen)
+    if _self.running or (_G.__CC_STUB and not listen) then sleep(secs); return end
+    local timer = os.startTimer(secs)
+    local kept = {}
+    while true do
+        local ev = table.pack(os.pullEvent())
+        if ev[1] == "timer" and ev[2] == timer then break end
+        if ev[1] == "modem_message" then
+            local parsed = type(ev[5]) == "table" and ev[5] or textutils.unserialise(tostring(ev[5]))
+            local valid, msg = false, nil
+            if parsed then valid, msg = proto.decode(parsed) end
+            if valid and msg.from == "server" and msg.to == _self.id then
+                if msg.type == proto.MSG.PARK and not _self.parked then
+                    _self.parked = true
+                    logWarn("PARKED: " .. tostring(type(msg.payload) == "table" and msg.payload.reason or "another turtle shares my id")
+                        .. " -- staying where I am")
+                elseif msg.type == proto.MSG.UNPARK and _self.parked then
+                    _self.parked = false
+                    logInfo("UNPARKED: my duplicate is seen to -- moving again")
+                end
+            end
+        end
+        kept[#kept + 1] = ev
+    end
+    for _, ev in ipairs(kept) do os.queueEvent(table.unpack(ev, 1, ev.n)) end
+end
+base._napHeeding = napHeeding
+function base.isParkedForTest() return _self.parked == true end
 base._recentCount  = function() return #_recentKeys end
 base._RECENT_MAX   = RECENT_MAX
 
@@ -1308,7 +1343,7 @@ function base.waitForPositionFix(why, positionOnly)
         -- Standing in the base, it tells the ATC so (atc.keepAlive): silent 180 s
         -- it is taken for dead and its section given away under it.
         if base.atc then pcall(base.atc.keepAlive) end
-        sleep(10)
+        napHeeding(10)
     end
     logInfo(string.format("Position and facing measured after %d retries: %d,%d,%d -- %s can go ahead",
         tries, _self.pos.x, _self.pos.y, _self.pos.z, tostring(why)))
@@ -2199,7 +2234,7 @@ function atc.book(waypoints, label, giveUp, path)
                 last and tostring(last.why) or "no answer from the ATC", _self.pos.x, _self.pos.y, _self.pos.z)
         end, now)
         report(now)
-        sleep(r and 2 or 3)
+        napHeeding(r and 2 or 3)
     end
 end
 
@@ -2547,7 +2582,7 @@ end
 
 local function tryMove(digFn, dir)
     -- Parked (duplicate_id): no step, whatever asks for one, until a person sees to it.
-    while _self.parked do sleep(10) end
+    while _self.parked do napHeeding(10) end
     -- NO TURTLE MOVES AFTER BOOT ON A GUESS (recovery layer release 2). Only
     -- miners ever called waitForPositionFix; delivery and support moved on
     -- whatever initPosition guessed ("Facing assumed north") -- the failure that
@@ -2598,7 +2633,7 @@ local function tryMove(digFn, dir)
                 _self.pos.x, _self.pos.y, _self.pos.z, dir)
         end, now)
         downReport(now)
-        sleep(2)
+        napHeeding(2)
     end
 
     -- Geofence: refuse any move that would leave the placed loader's footprint,
@@ -2684,6 +2719,8 @@ local function tryMove(digFn, dir)
     local blockReport     = nil
 
     while true do
+        -- Parked while it waited here (napHeeding took the PARK): no step.
+        while _self.parked do napHeeding(10) end
         if jMove(dir) then
             applyMove(dir)
             atc.progressed()
@@ -2783,7 +2820,7 @@ local function tryMove(digFn, dir)
                 end
             end
             -- Back off progressively: 0.5s → 1s → 1.5s → 2s (cap)
-            sleep(math.min(2.0, 0.5 * turtleWaits))
+            napHeeding(math.min(2.0, 0.5 * turtleWaits))
         elseif isComputerBlock(dir) then
             -- A computer is in the way: never dug, and it will not move -- the caller routes another way.
             logWarn(string.format("A computer blocks %s at %d,%d,%d -- not digging it", dir, _self.pos.x, _self.pos.y, _self.pos.z))
@@ -2915,7 +2952,7 @@ function atc.holdSlot(line, prefer, maxS)
                 last and tostring(last.why) or "no answer from the ATC", _self.pos.x, _self.pos.y, _self.pos.z)
         end, now)
         report(now)
-        sleep(r and 2 or 3)
+        napHeeding(r and 2 or 3)
     end
 end
 
