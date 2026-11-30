@@ -528,6 +528,18 @@ class TimerClearedIsAFailure(unittest.TestCase):
         (24 * MIN, "server", "WARN", "Job job_0261 retry 1/3: blocked"),                     # not a timer: not counted
     ]
 
+    def test_a_warehouse_timeout_abort_is_timer_cleared(self):
+        lines = [(10 * MIN, "warehouse", "-", "[WH] Abort [job_0300]: arrival timeout (>600s)"),
+                 (11 * MIN, "warehouse", "-", "[WH] Abort [job_0301]: CHESTS_PLACED timeout"),
+                 (12 * MIN, "warehouse", "-", "[WH] Abort [job_0302]: BATCH_DONE timeout"),
+                 (13 * MIN, "warehouse", "-", "[WH] Abort [job_0303]: server abort")]       # not a timer
+        run = make_run(hours=1, extra_lines=lines)
+        try:
+            got = sorted(c["kind"] for c in report.build_report(run)["timer_clears"])
+            self.assertEqual(got, ["wh_timeout"] * 3)
+        finally:
+            shutil.rmtree(run, ignore_errors=True)
+
     def test_hole_ready_and_job_timeouts_are_timer_cleared(self):
         run = make_run(hours=1, extra_lines=self.MORE_LINES)
         try:

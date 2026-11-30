@@ -701,6 +701,8 @@ TIMER_RX = (
     # the line where it fires; "Return home failed ...: no holding slot of mine in 120 s; retracing stopped" later is the same wait
     ("no_holding_slot", re.compile(r"\(no holding slot of mine in \d+ s\) -- retracing")),
     ("hole_ready_timeout", re.compile(r"No HOLE_READY signal after \d+s")),     # support_turtle.lua at 28e2a29
+    # warehouse.lua abortCurrent at efbf83e: a warehouse wait its own clock ended
+    ("wh_timeout", re.compile(r"\[WH\] Abort \[job_\d+\]: (?:arrival timeout|CHESTS_PLACED timeout|BATCH_DONE timeout)")),
 )
 # A delivery job failed by a timeout (delivery_turtle.lua failDelivery at 28e2a29). The turtle's line and the server's retry line
 # both name it and either can be lost, so one job's timeout within JOB_TIMEOUT_MERGE_MS counts once.
