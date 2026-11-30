@@ -816,6 +816,100 @@ end
 -- loop cannot be driven from here. What it pins is the structure that makes the
 -- difference: the floor is recognised BEFORE the retries, and it leaves the loop
 -- WITHOUT setting abort, because `abort` is what abandons the sector.
+-- EVERY REFUSAL REASON IS HANDLED AT EVERY CALL SITE (ruling, 2026-11-24).
+--
+-- digGuarded now names two refusals apart: would_dig_turtle and
+-- would_dig_computer. That is right for a reader -- a turtle moves on, a
+-- computer never will -- but it made every branch that tested only the old
+-- string into a hole, and one of those holes is dangerous.
+--
+-- digAdjacentOre treats an UNRECOGNISED reason as "this path does not apply"
+-- and falls back to walking into the cell. So a computer refusal left unhandled
+-- there would turn the guard that protects the ATC into exactly the collision it
+-- prevents. A mutant that drops the computer case from that branch survived
+-- until this test existed.
+--
+-- SOURCE-ONLY, weaker, and labelled: ore_turtle self-executes at load.
+-- NO DIRECT DIG IN THE MINING FILES (2026-11-24), the same pin W3 put on
+-- turtle_base after my warning found a real hole there: its vertical bypass
+-- called turtle.dig() itself, having checked only for a turtle, so it would
+-- have dug a computer. Their counting test failed on exactly that line.
+--
+-- Running the same check on my own files found them clean, but "clean today"
+-- is not a guarantee: a raw dig added later bypasses BOTH guards at once --
+-- the turtle one and the computer one -- and nothing else would notice. This
+-- is the test that notices.
+--
+-- TWO EXCEPTIONS, both deliberate and both named here so a third cannot arrive
+-- quietly:
+--   * mine_flow's DIG dispatch table IS digGuarded's implementation;
+--   * mine_flow's loader retrieval digs the loader TURTLE on purpose, which is
+--     the one dig in the codebase that must not go through a guard that
+--     refuses turtles. Its own position-and-identity check is stricter.
+suite["no raw turtle.dig outside digGuarded and the one loader exception (SOURCE-ONLY, weaker)"] =
+function(assert_eq)
+    local ALLOWED = {
+        ["mine_flow.lua"] = {
+            ["forward = function() return turtle.dig()     end,"] = true,
+            ["up      = function() return turtle.digUp()   end,"] = true,
+            ["down    = function() return turtle.digDown() end,"] = true,
+            ["local dug = turtle.dig()"] = true,
+        },
+    }
+    local offenders = {}
+    for _, file in ipairs({ "ore_turtle.lua", "mine_flow.lua", "loader_turtle.lua" }) do
+        local n = 0
+        for line in io.lines(file) do
+            n = n + 1
+            local trimmed = line:match("^%s*(.-)%s*$")
+            local isComment = trimmed:sub(1, 2) == "--"
+            if not isComment and trimmed:find("turtle%.dig") then
+                local ok = ALLOWED[file] and ALLOWED[file][trimmed]
+                if not ok then
+                    offenders[#offenders + 1] = file .. ":" .. n .. ": " .. trimmed
+                end
+            end
+        end
+    end
+    -- Self-test: the allowlist must be exact, so a changed line shows up rather
+    -- than being waved through by a loose pattern.
+    assert_eq(table.concat(offenders, " | "), "",
+        "every dig in the mining files must go through mine_flow.digGuarded -- a "
+        .. "raw dig bypasses the turtle guard AND the computer guard at once, and "
+        .. "the only two exceptions are digGuarded's own dispatch table and the "
+        .. "loader retrieval, which are allowlisted by their exact text")
+end
+
+suite["every digGuarded caller handles a computer refusal, not just a turtle (SOURCE-ONLY, weaker)"] =
+function(assert_eq)
+    local f = assert(io.open("ore_turtle.lua", "r"))
+    local src = f:read("*a"); f:close()
+
+    -- The dangerous one: the adjacent dig must REFUSE on a computer, never fall
+    -- through to the move-in path.
+    assert_eq(src:find('if why == "would_dig_turtle" or why == "would_dig_computer" then',
+                       1, true) ~= nil, true,
+        "digAdjacentOre must treat a computer refusal as a real refusal -- "
+        .. "falling through makes it walk into the block it just declined to dig")
+
+    -- And no call site may test the old reason ALONE. Counting is the check:
+    -- every occurrence of would_dig_turtle in a condition must sit beside a
+    -- would_dig_computer.
+    local alone = 0
+    for line in src:gmatch("[^\n]+") do
+        if line:find("would_dig_turtle", 1, true)
+           and (line:find("if ", 1, true) or line:find("and why", 1, true))
+           and not line:find("would_dig_computer", 1, true) then
+            alone = alone + 1
+        end
+    end
+    assert_eq(alone, 0,
+        "no branch may test would_dig_turtle without also testing "
+        .. "would_dig_computer (" .. alone .. " such lines) -- the fleet ruling "
+        .. "is that a turtle never digs a ComputerCraft block, so a branch that "
+        .. "covers only turtles leaves the computers it was written to protect")
+end
+
 suite["the world floor ends the descent instead of failing the sector (SOURCE-ONLY, weaker)"] =
 function(assert_eq)
     local f = assert(io.open("ore_turtle.lua", "r"))
@@ -945,8 +1039,24 @@ function(assert_eq)
     local f = assert(io.open("ore_turtle.lua", "r"))
     local src = f:read("*a"); f:close()
 
-    assert_eq(src:find("at this level before cross-level dedup", 1, true) ~= nil, true,
-        "the per-level line must say it is before dedup, or it reads as a total")
+    -- "at Y=%d before cross-level dedup" since 2026-11-24. It used to read "at
+    -- this level", naming no level, and four consecutive such lines from one
+    -- miner read as the same level scanned over and over -- which is exactly how
+    -- the question reached W1 ("do the repeated Y=16 scans mean the level is
+    -- being redone?"). They were four DIFFERENT levels. The line carries the
+    -- number a reader compares, so it has to carry the level too.
+    assert_eq(src:find("ore blocks at Y=%%d before ") ~= nil, true,
+        "the per-level line must name its LEVEL, or consecutive lines read as "
+        .. "rescans of one level")
+    assert_eq(src:find("cross%-level dedup") ~= nil, true,
+        "and must say it is before dedup, or it reads as a sector total")
+    -- Derived from the index it was given: scanSector takes levelIndex and has
+    -- no sy of its own. The first draft of this line used a bare `sy`, which
+    -- would have been nil and raised inside string.format at runtime -- it
+    -- compiled fine, so only reading the scope caught it.
+    assert_eq(src:find("SCAN_LEVELS[levelIndex]", 1, true) ~= nil, true,
+        "the level must come from SCAN_LEVELS[levelIndex], the only source in "
+        .. "scanSector's scope")
     -- Anchored on the COMPUTATION, not on the sentence. The message is built by
     -- concatenation, so "for the sector so far" never appears contiguously in
     -- the source -- which is the trap this project keeps relearning: assert on
