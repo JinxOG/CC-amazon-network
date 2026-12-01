@@ -172,4 +172,45 @@ return {
         assert_eq(r.said(string.format("%d,%d,%d", dock.x, SKY_Y, dock.z)), true,
             "and it still says where it really is")
     end,
+
+    -- ---- rule (b): Ready means home, for every role -----------------------------------------------------------
+
+    ["a turtle whose boot did not end on its dock reports RETURNING, not Ready"] =
+    function(assert_eq)
+        local proto = require("protocol")
+        local dock = dockOf()
+        local r = bootAt({ x = OVER_BASE.x, y = SKY_Y, z = OVER_BASE.z })
+        assert_eq(type(r.base.finishBoot), "function", "finishBoot exists, so this test cannot pass vacuously")
+        assert_eq(r.base.finishBoot(), false, "it did not finish on its dock")
+        assert_eq(r.base.statusForTest(), proto.STATUS.RETURNING,
+            "node_183 came out of boot on the base roof and logged 'Ready ... Pos:209,88,-2813' as IDLE; the server "
+            .. "took it at its word and job_0206 failed after three departure retries")
+    end,
+
+    ["and it does NOT cry for hands at boot -- that belongs where the flight fails"] =
+    function(assert_eq)
+        local r = bootAt({ x = OVER_BASE.x, y = SKY_Y, z = OVER_BASE.z })
+        r.base.finishBoot()
+        assert_eq(r.said("needs_hands"), false,
+            "a miner's flight home is deliberately deferred to its job handler, which has not run yet, so off-dock "
+            .. "at the end of boot is not yet a failure -- crying here would fire on every healthy recovery")
+    end,
+
+    ["a DELIVERY off its dock is held back by the same rule"] =
+    function(assert_eq)
+        local proto = require("protocol")
+        local r = bootAt({ x = OVER_BASE.x, y = SKY_Y, z = OVER_BASE.z }, proto.ROLE.DELIVERY)
+        assert_eq(r.base.finishBoot(), false, "one rule for every role, not a miner-only patch")
+        assert_eq(r.base.statusForTest(), proto.STATUS.RETURNING)
+    end,
+
+    ["a turtle that IS on its dock still comes up Ready and idle"] =
+    function(assert_eq)
+        local proto = require("protocol")
+        local dock = dockOf()
+        local r = bootAt({ x = dock.x, y = FLOOR_Y, z = dock.z })
+        assert_eq(r.base.finishBoot(), true, "the normal boot must still come up takeable, or the fleet stops working")
+        assert_eq(r.base.statusForTest(), proto.STATUS.IDLE)
+        assert_eq(r.said("needs_hands"), false, "and it asks for nothing")
+    end,
 }

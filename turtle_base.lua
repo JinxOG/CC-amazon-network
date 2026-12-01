@@ -4953,15 +4953,52 @@ function base.init(role)
     end
     register(role == proto.ROLE.MINER and BOOT_REGISTER_ATTEMPTS or nil)
     base.homeAfterBoot()
-    -- Startup homing may have set status to RETURNING — reset to IDLE now we're docked.
+    base.finishBoot()
+end
+
+-- READY MEANS HOME. The end of boot, for every role.
+--
+-- This used to be four unconditional lines in base.init, under the comment "reset to IDLE now we're docked" -- and
+-- nothing checked that we were. On 2026-12-01 node_183 came out of boot stopped on the base roof at 209,88,-2813,
+-- after its homing had returned false, and still logged
+--
+--     Ready. Fuel:97929/100000  Pos:209,88,-2813  Dock:bay 2 row A
+--
+-- as IDLE. The server took it at its word, dispatched job_0206, and the job failed after three departure retries.
+-- The user's rule is that no jam is papered over, and a turtle that announces itself ready from the sky papers over
+-- its own.
+--
+-- RETURNING rather than silence (the spec owner's ruling, option 2). The server, the dashboard and the run report all
+-- already understand RETURNING -- central_server treats a miner flying home after a reboot as not idle until it
+-- reports DOCKED -- so saying it costs nothing and names the gap. Withholding Ready quietly would leave the same gap
+-- unnamed, and W3's rescue logic keys on exactly these statuses: a RETURNING turtle is on its way, not stranded.
+--
+-- AND NO CRY FOR HANDS HERE. Being off the dock at the end of boot is not yet a failure: a miner's flight home is
+-- deliberately deferred to its job handler, which has not run yet. needs_hands belongs where the flight actually
+-- fails -- ore_turtle's "did NOT reach the dock" tail -- not at boot, where it would fire on every healthy recovery.
+function base.finishBoot()
+    local p = _self.pos
+    local home = _self.dock ~= nil
+        and p.y == CFG.FLOOR_Y and p.x == _self.dock.x and p.z == _self.dock.z
+    _self.jobId = nil
+    if not home then
+        base.setStatus(proto.STATUS.RETURNING)
+        -- Deliberately NOT facing the dock: it is not at the dock, and turning would throw away the facing its
+        -- recovery just measured (ore_turtle's boot recovery measures position and facing before anything moves).
+        logWarn(string.format("Boot did not end on my dock: at %d,%d,%d, dock %s -- RETURNING, not ready for work",
+            p.x, p.y, p.z,
+            _self.dock and string.format("bay %s row %s (%d,%d)", tostring(_self.dock.bay), tostring(_self.dock.row),
+                _self.dock.x, _self.dock.z) or "none"))
+        return false
+    end
     _self.status = proto.STATUS.IDLE
-    _self.jobId  = nil
     -- Face toward taxiway so the turtle is oriented consistently at its dock on boot.
-    if _self.dock then move.face(W.dockFacing(_self.dock)) end
+    move.face(W.dockFacing(_self.dock))
     logInfo(string.format("Ready. Fuel:%d/%d  Pos:%d,%d,%d  Dock:%s",
         fuel.level(), fuel.max(),
         _self.pos.x, _self.pos.y, _self.pos.z,
-        _self.dock and ("bay ".. _self.dock.bay .." row ".. _self.dock.row) or "none"))
+        ("bay ".. _self.dock.bay .." row ".. _self.dock.row)))
+    return true
 end
 
 -- ─── Main Event Loop ─────────────────────────────────────────────────────────
