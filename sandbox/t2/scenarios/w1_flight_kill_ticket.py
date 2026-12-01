@@ -32,6 +32,7 @@ hold the chunk, the four frozen miners have another cause and I would rather kno
 1x, and one kill rather than the burst's five: if the first kill strands a flying miner, the other four add nothing but
 time; if it does not, the burst is the wrong suspect anyway.
 """
+import os
 import re
 
 NAME = "w1_flight_kill_ticket"
@@ -40,8 +41,27 @@ NAME = "w1_flight_kill_ticket"
 # turtle's loader when the kill lands -- the condition all four failures shared.
 ZONE = {"x1": 1920, "z1": -2624, "x2": 1920, "z2": -2624, "minerCount": 1}
 
-TRAVEL_Y = 150          # the sky lane runs at y 200-210; well above working depth
+# y 200, NOT 150. W3's sharper measurement of replay-k splits the outcome by
+# height, and the split is the whole mechanism:
+#   y 185, over their sectors BESIDE THEIR OWN PLACED LOADERS -- node_245, 415,
+#          427 -- all three resumed at once after the restarts;
+#   y 210, on the sky lanes with the loader CARRIED -- node_269, 449, 461, 487
+#          and node_243 -- all five froze at the kill second.
+# So the discriminator is not "in flight", it is whether anything other than the
+# turtle's own running computer is holding that chunk. A threshold of 150 would
+# have accepted a y-185 miner beside its placed loader and answered a different
+# question entirely.
+LANE_Y = 200
 SETTLE_GAME_S = 240
+
+# Which kill to use. The spec owner asked for both, separately:
+#   crash   -- Control.server_crash: kills the Minecraft process with NO SAVE,
+#              which is what the shakeout's restart_burst5 does. A ticket AP
+#              never wrote cannot be restored.
+#   restart -- Control.world_restart: a clean stop that SAVES, then a start.
+# They are different questions and the answer may differ, so the run id says
+# which was used and the report records it.
+KILL_MODE = (os.environ.get("W1_KILL_MODE") or "crash").strip().lower()
 
 
 def steps(ctx):
@@ -66,7 +86,7 @@ def steps(ctx):
         dump = c.computers()
         for cid in miners:
             row = dump.get(cid)
-            if row and row.get("pos") and row["pos"][1] >= TRAVEL_Y and row.get("on"):
+            if row and row.get("pos") and row["pos"][1] >= LANE_Y and row.get("on"):
                 flyer["id"], flyer["pos"] = cid, row["pos"]
                 return True
         return False
@@ -74,7 +94,7 @@ def steps(ctx):
     up = ctx.wait_until(in_flight, 2 * 3600, poll=15)
     ctx.expect(bool(up) and flyer["id"] is not None,
                "a miner is in flight above y %d with its computer running (%s at %s) -- on the ground or at its dock "
-               "this would be testing something else entirely" % (TRAVEL_Y, flyer["id"], flyer["pos"]))
+               "this would be testing something else entirely" % (LANE_Y, flyer["id"], flyer["pos"]))
     if not up or flyer["id"] is None:
         ctx.note("INCONCLUSIVE: no miner reached sky height, so nothing was staged")
         return
@@ -85,16 +105,37 @@ def steps(ctx):
 
     # ---- and that it holds its OWN ticket and its chunk is up, BEFORE the kill ----
     loaded_before = "passed" in c.command("execute if loaded %d %d %d" % (x, y, z)).lower()
-    ticket_before = cid in {int(l.get("computer")) for l in c.chunk_loaders()}
-    ctx.note("before the kill: chunk loaded=%s, listed as holding a ticket=%s" % (loaded_before, ticket_before))
+    loaders_before = c.chunk_loaders()
+    ticket_before = cid in {int(l.get("computer")) for l in loaders_before}
+    # IS ANY PLACED LOADER NEAR IT? This is W3's split, so the report must say
+    # which case was staged rather than leaving a reader to assume. A miner over
+    # its own sector sits beside a loader standing in the world; a miner on the
+    # lane carries its loader and has nothing but itself.
+    near = []
+    for l in loaders_before:
+        lx, lz = l.get("chunk_x"), l.get("chunk_z")
+        if lx is None or lz is None:
+            continue
+        if max(abs(lx - (x // 16)), abs(lz - (z // 16))) <= 2:
+            near.append((l.get("computer"), lx, lz))
+    ctx.note("before the kill: chunk loaded=%s, holds its own ticket=%s, placed loaders within 2 chunks=%s"
+             % (loaded_before, ticket_before, near or "none"))
+    ctx.expect(not near,
+               "NOTHING ELSE is holding this chunk before the kill (placed loaders within 2 chunks: %s) -- a miner "
+               "beside its own placed loader resumed in every case W3 measured, so staging that case would answer a "
+               "different question" % (near or "none"))
     ctx.expect(loaded_before,
                "its chunk is loaded before the kill (%s) -- if it were already down, the kill would not be what "
                "stranded it and this run would say nothing" % loaded_before)
 
     # ---- THE TEST: kill the Minecraft process unsaved, then relaunch ----
-    ctx.note("killing the Minecraft process (server_crash: no save), then relaunching")
-    c.server_crash()
-    c.restart_after_crash()
+    if KILL_MODE == "restart":
+        ctx.note("CLEAN world_restart (the world is SAVED), then a start on the same run folder")
+        c.world_restart()
+    else:
+        ctx.note("server_crash: killing the Minecraft process with NO SAVE, the burst's own verb, then relaunching")
+        c.server_crash()
+        c.restart_after_crash()
     ctx.wait_game(SETTLE_GAME_S)
 
     # ---- what came back ----
@@ -126,5 +167,5 @@ def steps(ctx):
         verdict = ("STRANDED: chunk not loaded and computer not running after the restart. Nothing holds a flying "
                    "miner's chunk across a hard kill, so the ticket is held only by a running computer and a computer "
                    "can only run in a loaded chunk -- it can never recover on its own")
-    ctx.note("MECHANISM VERDICT: %s" % verdict)
+    ctx.note("MECHANISM VERDICT (%s): %s" % (KILL_MODE, verdict))
     ctx.expect(verdict is not None, "the experiment produced a reading: %s" % verdict)
