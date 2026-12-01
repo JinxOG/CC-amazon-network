@@ -113,6 +113,27 @@ class Interventions:
     def __init__(self, ctx, control):
         self._ctx, self._c = ctx, control
 
+    def _stamp(self):
+        """The game clock for an intervention record, or None when the server cannot answer.
+
+        A VERB TAKEN WHILE THE SERVER IS DOWN CANNOT BE STAMPED, and restart_after_crash is the one whose whole purpose
+        is to be called then. Until this existed, `wrapper` built the record by calling game_seconds() first, so that
+        call went to a dead server, retried 8 times at 3 s and raised `no game time from the server` -- and because the
+        stamp is evaluated while building the dict, the record was never even appended. The restart therefore never ran.
+        Three slots of w1_flight_kill_ticket died exactly there, each leaving a dead java process, one Starting/Done pair
+        in console.log, and a pids.json still naming the killed pid.
+
+        It survived because prove_verbs.py exercises server_crash/restart_after_crash on a RAW Control: the pair is
+        genuinely proven, and was still unusable from any scenario, which all get this wrapper. A proof that bypasses
+        the only path callers take proves the verb and not its reachability.
+
+        Losing the TIMESTAMP of an intervention costs a reader one column. Losing the RECORD of it means the report
+        claims the fleet was left alone when it was not, so the record is what must survive."""
+        try:
+            return self._ctx.game_seconds()
+        except Exception:                                        # noqa: BLE001 - a dead server is the expected case here
+            return None
+
     def __getattr__(self, name):
         attr = getattr(self._c, name)
         if not callable(attr) or name in READ_ONLY or name.startswith("_"):
@@ -121,13 +142,13 @@ class Interventions:
             def command_wrapper(text, *args, **kwargs):
                 if world_changing_command(text):
                     self._ctx.interventions.append({"verb": "command", "args": [repr(text)] + [repr(a) for a in args],
-                                                    "kwargs": {k: repr(v) for k, v in kwargs.items()}, "game_seconds": self._ctx.game_seconds()})
+                                                    "kwargs": {k: repr(v) for k, v in kwargs.items()}, "game_seconds": self._stamp()})
                 return attr(text, *args, **kwargs)
             return command_wrapper
 
         def wrapper(*args, **kwargs):
             self._ctx.interventions.append({"verb": name, "args": [repr(a) for a in args], "kwargs": {k: repr(v) for k, v in kwargs.items()},
-                                            "game_seconds": self._ctx.game_seconds()})
+                                            "game_seconds": self._stamp()})
             return attr(*args, **kwargs)
         return wrapper
 
@@ -393,6 +414,13 @@ def forge_version(run):
         return "unknown"
 
 
+def intervention_line(i):
+    """One INTERVENTIONS row. `game ? s` is a reading in its own right, not a gap: the clock could not be read because the
+    server was DOWN when this verb was taken, which is true of every verb whose job is to bring it back."""
+    return "game %s s: %s(%s)" % ("?" if i["game_seconds"] is None else "%.0f" % i["game_seconds"], i["verb"],
+                                  ", ".join(i["args"] + ["%s=%s" % kv for kv in i["kwargs"].items()]))
+
+
 def final_game_seconds(ctx):
     """(game seconds since the start, a note or None). NEVER RAISES (W1, 2026-12-01): a server that does not answer at the end
     -- a scenario that kills it on purpose, or one that never came back -- made write_report raise, and the run wrote no
@@ -476,7 +504,7 @@ def write_report(ctx, scenario, pin, error, since_iso, tools, started_wall):
     if ctx.interventions:
         o += ["Verbs that changed the world or a computer during the run. A report with interventions is not evidence the fleet works unaided "
               "unless the intervention is the test.", ""]
-        o += ["- game %.0f s: %s(%s)" % (i["game_seconds"], i["verb"], ", ".join(i["args"] + ["%s=%s" % kv for kv in i["kwargs"].items()])) for i in ctx.interventions]
+        o += ["- " + intervention_line(i) for i in ctx.interventions]
     else:
         o.append("None. Nobody reached into the run.")
     o += ["", "## Jobs and ore", "", "- Sector lines logged as done: %d" % summary["sector_done_lines"],

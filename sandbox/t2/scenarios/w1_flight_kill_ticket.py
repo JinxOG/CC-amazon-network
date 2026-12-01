@@ -31,6 +31,18 @@ hold the chunk, the four frozen miners have another cause and I would rather kno
 
 1x, and one kill rather than the burst's five: if the first kill strands a flying miner, the other four add nothing but
 time; if it does not, the burst is the wrong suspect anyway.
+
+WHAT THE THIRD SLOT (w1-flight-kill-crash-c) TAUGHT, written down because all three of its faults were mine:
+
+1. The "nothing else is holding this chunk" check counted the FLYER ITSELF. `chunk list` reports a flying miner among the
+   ticket holders -- that is this card's own premise, measured in w1-lane-ticket-d -- so the check could not be satisfied
+   by any position in the world. It now excludes the miner's own ticket, which is the subject of the measurement rather
+   than a confound.
+2. It staged a miner at sky height over the BASE (171,200,-2813) while still climbing out, with 17 other turtles' parked
+   loaders in that same chunk. Height alone is satisfied by the climb, so "alone" is now part of what the run WAITS for
+   instead of only what it checks afterwards.
+3. It crashed the server anyway after both staging checks had failed, which is the most expensive possible way to
+   produce no reading. A failed stage now returns before the kill.
 """
 import os
 import re
@@ -81,23 +93,64 @@ def steps(ctx):
     # control.computers() is computercraft dump: the real block position and
     # whether the computer is RUNNING. /state would give a lagging reported
     # position, which is the mistake that cost run w1-lane-ticket-a.
-    flyer = {"id": None, "pos": None}
+    flyer = {"id": None, "pos": None, "near": None}
+
+    def others_holding(cid, x, z, loaders):
+        """Chunk tickets within 2 chunks that are NOT this miner's own.
+
+        EXCLUDING ITSELF IS THE WHOLE POINT. `chunk list` reports a flying miner
+        among the ticket holders -- that is my own run w1-lane-ticket-d's finding
+        and the premise of this card -- so a check that counted every ticket near
+        the turtle counted the turtle, and could never be satisfied by any
+        position in the world. Run crash-c failed on exactly that.
+
+        What the card needs is whether anything OTHER than its own running
+        computer is holding the chunk up, because that is W3's split: a miner
+        over its own sector sits beside a loader standing in the world and
+        resumed in every case they measured; a miner on the lane carries its
+        loader and has nothing but itself."""
+        near = []
+        for l in loaders:
+            try:
+                lid = int(l.get("computer"))
+            except (TypeError, ValueError):
+                lid = None
+            lx, lz = l.get("chunk_x"), l.get("chunk_z")
+            if lx is None or lz is None or lid == cid:
+                continue
+            if max(abs(lx - (x >> 4)), abs(lz - (z >> 4))) <= 2:
+                near.append((lid, lx, lz))
+        return near
 
     def in_flight():
+        # ALONE as well as high. Crash-c staged node_183 at 171,200,-2813, which
+        # is sky height over the BASE: it had not departed, it was climbing, and
+        # 17 other turtles' loaders were parked in that same chunk. Height alone
+        # is satisfied by the climb out, so the condition the card is about --
+        # nothing but the turtle holding its chunk -- has to be part of WAITING,
+        # not only of checking afterwards. Otherwise the wait ends at the first
+        # moment that looks right and the check then refuses it.
         dump = c.computers()
+        loaders = c.chunk_loaders()
         for cid in miners:
             row = dump.get(cid)
-            if row and row.get("pos") and row["pos"][1] >= LANE_Y and row.get("on"):
-                flyer["id"], flyer["pos"] = cid, row["pos"]
-                return True
+            if not (row and row.get("pos") and row["pos"][1] >= LANE_Y and row.get("on")):
+                continue
+            px, _, pz = row["pos"]
+            near = others_holding(cid, px, pz, loaders)
+            if near:
+                continue
+            flyer["id"], flyer["pos"], flyer["near"] = cid, row["pos"], near
+            return True
         return False
 
     up = ctx.wait_until(in_flight, 2 * 3600, poll=15)
     ctx.expect(bool(up) and flyer["id"] is not None,
-               "a miner is in flight above y %d with its computer running (%s at %s) -- on the ground or at its dock "
-               "this would be testing something else entirely" % (LANE_Y, flyer["id"], flyer["pos"]))
+               "a miner is in flight above y %d with its computer running and NOTHING ELSE holding its chunk (%s at %s) "
+               "-- on the ground, at its dock, or still climbing over the base beside everyone's parked loaders, this "
+               "would be testing something else entirely" % (LANE_Y, flyer["id"], flyer["pos"]))
     if not up or flyer["id"] is None:
-        ctx.note("INCONCLUSIVE: no miner reached sky height, so nothing was staged")
+        ctx.note("INCONCLUSIVE: no miner was ever alone at sky height, so nothing was staged and nothing was killed")
         return
 
     cid, pos = flyer["id"], flyer["pos"]
@@ -105,29 +158,29 @@ def steps(ctx):
     ctx.note("staged: node_%d in flight at %d,%d,%d" % (cid, x, y, z))
 
     # ---- and that it holds its OWN ticket and its chunk is up, BEFORE the kill ----
+    # Re-read rather than trust the wait: loaders get placed and picked up while
+    # we are talking to the server, so the state at the kill is the one that counts.
     loaded_before = "passed" in c.command("execute if loaded %d %d %d" % (x, y, z)).lower()
     loaders_before = c.chunk_loaders()
     ticket_before = cid in {int(l.get("computer")) for l in loaders_before}
-    # IS ANY PLACED LOADER NEAR IT? This is W3's split, so the report must say
-    # which case was staged rather than leaving a reader to assume. A miner over
-    # its own sector sits beside a loader standing in the world; a miner on the
-    # lane carries its loader and has nothing but itself.
-    near = []
-    for l in loaders_before:
-        lx, lz = l.get("chunk_x"), l.get("chunk_z")
-        if lx is None or lz is None:
-            continue
-        if max(abs(lx - (x // 16)), abs(lz - (z // 16))) <= 2:
-            near.append((l.get("computer"), lx, lz))
-    ctx.note("before the kill: chunk loaded=%s, holds its own ticket=%s, placed loaders within 2 chunks=%s"
+    near = others_holding(cid, x, z, loaders_before)
+    ctx.note("before the kill: chunk loaded=%s, holds its own ticket=%s, OTHER ticket holders within 2 chunks=%s"
              % (loaded_before, ticket_before, near or "none"))
     ctx.expect(not near,
-               "NOTHING ELSE is holding this chunk before the kill (placed loaders within 2 chunks: %s) -- a miner "
-               "beside its own placed loader resumed in every case W3 measured, so staging that case would answer a "
-               "different question" % (near or "none"))
+               "NOTHING ELSE is holding this chunk at the kill (other holders within 2 chunks: %s) -- a miner beside a "
+               "placed loader resumed in every case W3 measured, so staging that case would answer a different question"
+               % (near or "none"))
     ctx.expect(loaded_before,
                "its chunk is loaded before the kill (%s) -- if it were already down, the kill would not be what "
                "stranded it and this run would say nothing" % loaded_before)
+
+    # DO NOT KILL A SERVER THE RUN CANNOT READ A VERDICT FROM. Crash-c failed both
+    # of these and crashed the server anyway, costing a slot to produce no reading:
+    # after a failed stage the kill cannot answer the question, and a crashed server
+    # is the most expensive way to say "inconclusive".
+    if near or not loaded_before:
+        ctx.note("INCONCLUSIVE: staging invalid at the kill, so the server was left alone")
+        return
 
     # ---- THE TEST: kill the Minecraft process unsaved, then relaunch ----
     if KILL_MODE == "restart":

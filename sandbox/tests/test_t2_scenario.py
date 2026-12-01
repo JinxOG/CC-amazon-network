@@ -166,5 +166,77 @@ class ConsoleCommandsAreInterventions(unittest.TestCase):
         self.assertEqual([i["args"][0] for i in c.interventions], ["'fill 0 0 0 1 1 1 air'", "'forceload add 5 5'"])
 
 
+class DeadControl:
+    """A Control whose rcon is gone, as it is between server_crash() and the restart. Its command() raises, which is what
+    makes ctx.gametime() give up, and it records the verbs it is asked for so a test can see whether they RAN."""
+
+    def __init__(self):
+        self.ran = []
+        self._rcon = None
+
+    def command(self, text):
+        raise OSError("rcon refused: the server is dead")
+
+    def restart_after_crash(self):
+        self.ran.append("restart_after_crash")
+        return {"server": 4242}
+
+
+def dead_server_ctx():
+    c = scenario.Ctx.__new__(scenario.Ctx)
+    c.interventions = []
+    c.g0 = 1000                      # a clock that STARTED, so game_seconds() really asks the server
+    c._c = DeadControl()
+    c._raw = c._c
+    c.control = scenario.Interventions(c, c._c)
+    return c
+
+
+class AVerbTakenWhileTheServerIsDown(unittest.TestCase):
+    """W1, 2026-12-01. Interventions.wrapper stamped every record with ctx.game_seconds() while BUILDING the dict, so a
+    verb called with the server dead sent that read to a dead server, retried 8 times at 3 s and raised -- and because
+    the stamp was evaluated first, the record was never appended and THE VERB NEVER RAN.
+
+    restart_after_crash is the verb whose entire purpose is to be called then, so it was unreachable from every scenario.
+    Three slots of w1_flight_kill_ticket died there, each leaving a killed java process, one Starting/Done pair in
+    console.log and a pids.json still naming the dead pid.
+
+    It survived because prove_verbs.py exercises server_crash/restart_after_crash on a RAW Control, never on the wrapper
+    that every scenario gets. The verb was genuinely proven and still unusable: a proof that bypasses the only path
+    callers take says nothing about reachability. These tests go through the wrapper for that reason."""
+
+    def setUp(self):
+        self._sleep = scenario.time.sleep
+        scenario.time.sleep = lambda s: None       # or gametime's 8 retries cost 24 real seconds
+
+    def tearDown(self):
+        scenario.time.sleep = self._sleep
+
+    def test_the_verb_still_runs(self):
+        c = dead_server_ctx()
+        self.assertEqual(c.control.restart_after_crash(), {"server": 4242})
+        self.assertEqual(c._c.ran, ["restart_after_crash"], "the restart must actually reach the Control")
+
+    def test_and_is_still_recorded_with_an_unknown_clock(self):
+        c = dead_server_ctx()
+        c.control.restart_after_crash()
+        self.assertEqual([i["verb"] for i in c.interventions], ["restart_after_crash"],
+                         "losing the RECORD lets a report claim the fleet was left alone when it was not")
+        self.assertIsNone(c.interventions[0]["game_seconds"])
+
+    def test_the_report_says_the_clock_was_unreadable_rather_than_crashing_on_it(self):
+        c = dead_server_ctx()
+        c.control.restart_after_crash()
+        self.assertEqual(scenario.intervention_line(c.interventions[0]), "game ? s: restart_after_crash()")
+
+    def test_a_live_server_is_still_stamped_with_a_number(self):
+        """The fix must not turn every stamp into None -- then the '?' could never fail and would say nothing."""
+        c = dead_server_ctx()
+        c._raw = FakeRaw(["The time is %d" % (1000 + 20 * 42)])
+        c.control.restart_after_crash()
+        self.assertEqual(c.interventions[0]["game_seconds"], 42.0)
+        self.assertEqual(scenario.intervention_line(c.interventions[0]), "game 42 s: restart_after_crash()")
+
+
 if __name__ == "__main__":
     unittest.main()
