@@ -34,6 +34,7 @@ time; if it does not, the burst is the wrong suspect anyway.
 """
 import os
 import re
+import time
 
 NAME = "w1_flight_kill_ticket"
 
@@ -136,6 +137,28 @@ def steps(ctx):
         ctx.note("server_crash: killing the Minecraft process with NO SAVE, the burst's own verb, then relaunching")
         c.server_crash()
         c.restart_after_crash()
+
+    # WAIT FOR THE SERVER TO ANSWER BEFORE ASKING FOR THE GAME CLOCK.
+    #
+    # Run w1-flight-kill-crash died here with "no game time from the server":
+    # ctx.gametime retries 8 times at 3 s, so it gives up after 24 seconds, and a
+    # relaunched server needs longer than that to accept rcon. Control.command
+    # reconnects on its own (it nulls _rcon and retries), so poll it directly
+    # until the server speaks, then use the clock.
+    back = None
+    for attempt in range(60):                     # up to ~5 minutes of real time
+        try:
+            if c.command("list"):
+                back = attempt
+                break
+        except Exception:                          # noqa: BLE001 - not up yet
+            pass
+        time.sleep(5)
+    ctx.note("server answered rcon again after about %s s" % ("%d" % (back * 5) if back is not None else ">300"))
+    ctx.expect(back is not None,
+               "the server came back and answered rcon -- without that, nothing below is a reading about the turtle")
+    if back is None:
+        return
     ctx.wait_game(SETTLE_GAME_S)
 
     # ---- what came back ----
