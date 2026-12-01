@@ -46,6 +46,38 @@ class GameTime(unittest.TestCase):
         self.assertIn("nothing", str(cm.exception))
 
 
+class ReportWithTheServerDown(unittest.TestCase):
+    """W1, 2026-12-01: write_report called ctx.game_seconds() unconditionally, and a server that did not answer at the end
+    (a scenario that kills it on purpose) raised there, so the run wrote NO report and its notes were lost. The end game time
+    now comes from the last tick sample when the server cannot say, and the report says so."""
+
+    def test_a_dead_server_gives_the_last_sample_and_a_note(self):
+        scenario.time.sleep = lambda s: None
+        c = ctx_with(FakeRaw([RuntimeError("rcon refused")] * 8))
+        c.g0, c.samples, c.notes = 1000, [(0.0, 1000 + 20 * 300, None, 20)], []
+        secs, note = scenario.final_game_seconds(c)
+        self.assertEqual(secs, 300.0)
+        self.assertIn("TRUNCATED", note)
+
+    def test_a_failed_report_still_leaves_the_notes_on_disk(self):
+        import json, shutil, tempfile
+        d = tempfile.mkdtemp()
+        try:
+            c = scenario.Ctx.__new__(scenario.Ctx)
+            c.run, c.checks, c.notes, c.interventions = d, [{"ok": True, "what": "staged"}], ["a reading"], []
+            scenario.emergency_report(c, None, RuntimeError("boom"))
+            saved = json.load(open(os.path.join(d, "report_emergency.json"), encoding="utf8"))
+            self.assertEqual(saved["notes"], ["a reading"])
+            self.assertIn("boom", saved["why"])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_a_live_server_is_asked(self):
+        c = ctx_with(FakeRaw(["The time is 7000"]))
+        c.g0, c.samples, c.notes = 1000, [], []
+        self.assertEqual(scenario.final_game_seconds(c), (300.0, None))
+
+
 class DispatchSpacing(unittest.TestCase):
     """central_server drops a bridge command whose (bridge ms stamp, type) it has seen: 126 HOLD_TURTLEs posted back to back
     lost 29 as 'duplicate ignored' (shakeout-fleet-d, 2026-11-12). No two posts may reach the bridge in one millisecond."""

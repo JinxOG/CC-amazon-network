@@ -393,10 +393,41 @@ def forge_version(run):
         return "unknown"
 
 
+def final_game_seconds(ctx):
+    """(game seconds since the start, a note or None). NEVER RAISES (W1, 2026-12-01): a server that does not answer at the end
+    -- a scenario that kills it on purpose, or one that never came back -- made write_report raise, and the run wrote no
+    report and lost its notes. Then the last tick sample stands in, and the note says so."""
+    try:
+        return ctx.game_seconds(), None
+    except Exception as ex:  # noqa: BLE001
+        s = getattr(ctx, "samples", None) or []
+        g0 = getattr(ctx, "g0", None)
+        if s and g0 is not None:
+            secs = round((s[-1][1] - g0) / 20, 1)
+            return secs, ("TRUNCATED: the server did not answer at the end (%s); game time is the last tick sample's, %.0f s"
+                          % (ex, secs))
+        return 0, "TRUNCATED: the server did not answer at the end (%s) and no tick sample was taken: game time unknown" % ex
+
+
+def emergency_report(ctx, error, why):
+    """report_emergency.json: what the run knew when write_report itself failed -- its checks, notes and interventions -- so
+    a scenario that kills the server on purpose never ends with nothing on disk. Never raises."""
+    try:
+        with open(os.path.join(ctx.run, "report_emergency.json"), "w", encoding="utf8") as f:
+            json.dump({"why": "write_report failed: %s: %s" % (type(why).__name__, why), "error": error,
+                       "checks": getattr(ctx, "checks", None), "notes": getattr(ctx, "notes", None),
+                       "interventions": getattr(ctx, "interventions", None)}, f, indent=1, default=repr)
+        print("REPORT FAILED (%s: %s): checks and notes saved in report_emergency.json" % (type(why).__name__, why))
+    except Exception as ex:  # noqa: BLE001
+        print("REPORT FAILED and so did the emergency copy: %s / %s" % (why, ex))
+
+
 def write_report(ctx, scenario, pin, error, since_iso, tools, started_wall):
     summary = job_summary(ctx)
     seconds = time.time() - ctx.t0_real
-    game_total = ctx.game_seconds()
+    game_total, gnote = final_game_seconds(ctx)
+    if gnote:
+        ctx.notes.append(gnote)
     mean_speed = round(game_total / seconds, 2) if seconds else None
     src = open(os.path.join(ctx.run, "bridge", "BRIDGE_SOURCE.txt")).read().strip().replace("\n", "; ")
     rep = {"scenario": scenario.NAME, "run": ctx.run, "started": started_wall, "pinned_commit": pin, "forge": forge_version(ctx.run), "control_mod": getattr(ctx, "t2", None), "bridge_source": src,
@@ -520,7 +551,10 @@ def main():
         ctx.t2 = t2_summary(ctx)
     except Exception as e:  # noqa: BLE001 - the report must still be written
         ctx.t2 = {"error": str(e)}
-    write_report(ctx, scenario, pin, error, since_iso, tools, started)
+    try:
+        write_report(ctx, scenario, pin, error, since_iso, tools, started)
+    except Exception as e:  # noqa: BLE001 - W1, 2026-12-01: a report that cannot be written must not lose the notes, nor the stop
+        emergency_report(ctx, error, e)
     if "--keep-running" not in args:
         runmod.stop(run_id)
     # A scenario's own work for after the game server is stopped (the shakeout report reads a day of logs: not while the
