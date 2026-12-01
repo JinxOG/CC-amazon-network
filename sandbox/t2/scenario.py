@@ -120,8 +120,14 @@ class Interventions:
         is to be called then. Until this existed, `wrapper` built the record by calling game_seconds() first, so that
         call went to a dead server, retried 8 times at 3 s and raised `no game time from the server` -- and because the
         stamp is evaluated while building the dict, the record was never even appended. The restart therefore never ran.
-        Three slots of w1_flight_kill_ticket died exactly there, each leaving a dead java process, one Starting/Done pair
-        in console.log, and a pids.json still naming the killed pid.
+
+        Three slots of w1_flight_kill_ticket (w1-flight-kill-crash, -crash-b, -crash-c) failed to restart, and each left
+        the same signature: ONE "Starting minecraft server"/"Done" pair in logs/latest.log, no java process, and a
+        pids.json still naming the killed pid. Being precise about which of them points HERE, because the first two do
+        not: their tracebacks are in write_report, which called ctx.game_seconds() unconditionally and so crashed on the
+        same dead clock, replacing the scenario's own error and writing no report at all. The restart had already failed
+        in both, silently. c8af07e fixed that masking, and crash-c is the first run where the real error surfaced and
+        could be attributed to this stamp.
 
         It survived because prove_verbs.py exercises server_crash/restart_after_crash on a RAW Control: the pair is
         genuinely proven, and was still unusable from any scenario, which all get this wrapper. A proof that bypasses

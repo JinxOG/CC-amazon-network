@@ -198,8 +198,11 @@ class AVerbTakenWhileTheServerIsDown(unittest.TestCase):
     the stamp was evaluated first, the record was never appended and THE VERB NEVER RAN.
 
     restart_after_crash is the verb whose entire purpose is to be called then, so it was unreachable from every scenario.
-    Three slots of w1_flight_kill_ticket died there, each leaving a killed java process, one Starting/Done pair in
-    console.log and a pids.json still naming the dead pid.
+    Three slots of w1_flight_kill_ticket failed to restart (w1-flight-kill-crash, -crash-b, -crash-c), each leaving one
+    Starting/Done pair in logs/latest.log, no java process and a pids.json naming the killed pid. Only crash-c's error
+    points at this stamp: in the first two, write_report crashed on the same dead clock and REPLACED the scenario's own
+    error, so no report was written and the restart's failure was silent. c8af07e fixed that masking and crash-c then
+    named the real cause.
 
     It survived because prove_verbs.py exercises server_crash/restart_after_crash on a RAW Control, never on the wrapper
     that every scenario gets. The verb was genuinely proven and still unusable: a proof that bypasses the only path
