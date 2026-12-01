@@ -231,17 +231,30 @@ def steps(ctx):
         ctx.note("chunk status unavailable: %s" % e)
 
     # THE VERDICT, recorded not asserted -- see the header.
+    #
+    # EACH BRANCH MUST NAME ITS OWN ARM. The first version of this text said a surviving chunk means "a hard kill in
+    # flight does NOT strand it and replay-k's four frozen miners have another cause" -- and then ran on the CLEAN
+    # restart arm, where no hard kill happened at all. replay-k's burst uses server_crash, the unsaved verb, which
+    # w1-flight-kill-crash-d showed DOES strand a flyer. So that sentence would have told a reader the exact opposite of
+    # what both runs measured. The two arms are different questions (that is why the spec owner asked for both), and a
+    # verdict that does not say which one it came from is worse than no verdict.
+    saved = KILL_MODE == "restart"
     if loaded_after and running_after:
-        verdict = ("SOMETHING HELD THE CHUNK: the miner's chunk came back loaded and its computer is running, so a hard "
-                   "kill in flight does NOT strand it and replay-k's four frozen miners have another cause")
+        verdict = ("SOMETHING HELD THE CHUNK: its chunk came back loaded and its computer is running. " + (
+            "This was the CLEAN restart, which SAVES, so the saved chunk/ticket state was restored -- it says nothing "
+            "about an unsaved crash, and nothing about replay-k, whose burst uses server_crash."
+            if saved else
+            "This was the UNSAVED kill, so something outside the turtle's own running computer held that chunk, and "
+            "replay-k's frozen miners need another explanation."))
     elif loaded_after and not running_after:
         verdict = ("CHUNK BACK BUT COMPUTER OFF: the chunk is loaded and the computer did not restart, so the chunk is "
                    "not what stranded it -- something has to turn an off computer back on")
     elif running_after:
         verdict = "CONTRADICTORY: computer running while the game says its chunk is not loaded; re-read before trusting"
     else:
-        verdict = ("STRANDED: chunk not loaded and computer not running after the restart. Nothing holds a flying "
-                   "miner's chunk across a hard kill, so the ticket is held only by a running computer and a computer "
-                   "can only run in a loaded chunk -- it can never recover on its own")
+        verdict = ("STRANDED: chunk not loaded and computer not running afterwards. Nothing held this flying miner's "
+                   "chunk across a %s, so the ticket is held only by a running computer and a computer can only run in "
+                   "a loaded chunk -- it can never recover on its own"
+                   % ("CLEAN saved restart, which is the stronger result of the two" if saved else "hard unsaved kill"))
     ctx.note("MECHANISM VERDICT (%s): %s" % (KILL_MODE, verdict))
     ctx.expect(verdict is not None, "the experiment produced a reading: %s" % verdict)
