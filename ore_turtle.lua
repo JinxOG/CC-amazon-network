@@ -3350,9 +3350,12 @@ local hok, herr = pcall(function()
         return
     end
     if loader_state.hasPlaced() then return end
-    if base.isInsideBuilding(base.getPos()) then return end
+    -- ON THE FLOOR, not merely over the footprint (base.isHomeOnFloor). These two guards mean "I am already home,
+    -- there is nothing to fly": with the old half-space check a miner stranded on the sky lane ABOVE the base
+    -- answered yes to that and never flew home at all. node_183, 2026-12-01, 209,200,-2813.
+    if base.isHomeOnFloor(base.getPos()) then return end
     base.waitForPositionFix("rebooted outside the base with no loader to recover")
-    if base.isInsideBuilding(base.getPos()) then return end
+    if base.isHomeOnFloor(base.getPos()) then return end
     print("[MINER] Rebooted outside the base with nothing to recover -- flying home")
     base.sendProgress("rebooted_outside_base: flying home")
     -- Flown as an autonomous return, like boot recovery's flight: a server down
@@ -3394,7 +3397,9 @@ end
 -- changes.
 base.setIdleAction(function()
     if not _resumeOrder then return end
-    if base.isInsideBuilding(base.getPos()) then _resumeOrder = nil; return end
+    -- Likewise: home means ON the floor. A miner holding position in the sky over the base is not home, and dropping
+    -- its resume order here would have left it hovering with nothing to go back to.
+    if base.isHomeOnFloor(base.getPos()) then _resumeOrder = nil; return end
     local why = base.isRecalled() and "job_recalled" or "no_job_came_back"
     print("[MINER] Held position for 3 min and no job arrived — going home: " .. why)
     base.sendProgress("reboot_recovery_home: " .. why)
