@@ -120,6 +120,9 @@ def restart_and_wait_online(ctx, seconds=600):
     return ok
 
 
+ARRIVALS_FORCELOAD = (224, -2816, 271, -2769)   # x1, z1, x2, z2: the arrivals column and the holding line (as w3_atc_pair_split)
+
+
 def setup(ctx, only=None):
     """Builds the shakeout world and fleet (module doc, steps 1-7). Returns {node_id: dock cell}. `only` (a predicate on a dock
     cell) places part of the fleet: the 1x side test's bay 1 (fleet.place_fleet)."""
@@ -152,6 +155,18 @@ def setup(ctx, only=None):
     ctx.expect(v["dock_air"] == v["dock_total"] and v["under_ok"] == v["under_total"],
                "the world is built: dock cells air %d of %d, under-dock chests %d of %d" % (v["dock_air"], v["dock_total"],
                                                                                          v["under_ok"], v["under_total"]))
+
+    # 3a. THE ARRIVALS SIDE IS KEPT LOADED, AS THE LIVE BASE MUST BE (memory reference_t2_arrivals_side_dead): in the test world
+    # copy the chunk column at x 224-239 by the arrivals hole, and the holding line to x 271, do not tick -- the base is held by
+    # the Chunk Loaders mod and AP turtles, and that hold leaves them out. A pair standing there at a hard kill stays frozen for
+    # good (payload-i: node_213 and node_234 at 232-233,60,-2785, journals last written at the first kill). Every other T2 run
+    # through the arrivals hole forceloads it; the shakeout did not. Added BEFORE 3b's clean restart, so the world saves it and
+    # it outlives the unsaved kills of the restart faults.
+    x1, z1, x2, z2 = ARRIVALS_FORCELOAD
+    r = c.command("forceload add %d %d %d %d" % (x1, z1, x2, z2)) or ""
+    q = c.command("forceload query %d %d" % ((x1 + x2) // 2, (z1 + z2) // 2)) or ""
+    ctx.expect("force" in q.lower() and "not" not in q.lower(),
+               "the arrivals side is force-loaded, as live must keep it (add: %s; query: %s)" % (r.strip()[:80], q.strip()[:80]))
 
     # 3b. one world restart before any turtle is placed: the RS network only picks up the creative storage block on a load
     restart_and_wait_online(ctx)
