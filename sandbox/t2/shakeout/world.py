@@ -474,8 +474,34 @@ def commands_of(interventions):
 # Reading and setting blocks
 # ---------------------------------------------------------------------------------------------------------------------------
 
+RETRIES = 5
+RETRY_WAIT = 1.0
+
+
 def _passed(c, pos, spec):
-    return "Test passed" in c.command("execute if block %d %d %d %s" % (tuple(pos) + (spec,)))
+    """Whether the block at pos is `spec`. A reply that says neither yes nor no (empty under lag, a chunk still loading) is asked
+    again: read as "no", it stopped shakeout-24h-c's setup on a plain block. Empty every time raises: nothing is known then."""
+    text = "execute if block %d %d %d %s" % (tuple(pos) + (spec,))
+    for attempt in range(RETRIES):
+        out = c.command(text) or ""
+        if "Test passed" in out:
+            return True
+        if "Test failed" in out:
+            return False
+        if attempt + 1 < RETRIES:
+            time.sleep(RETRY_WAIT)
+    if not out.strip():
+        raise RuntimeError("no reply about the block at %s (%s) in %d attempt(s)" % (tuple(pos), spec, RETRIES))
+    return False
+
+
+def _block_data(c, pos):
+    """c.block_data, asked again when the reply is empty (a block with no data says so in words)."""
+    for attempt in range(RETRIES):
+        out = c.block_data(pos)
+        if out or attempt + 1 == RETRIES:
+            return out
+        time.sleep(RETRY_WAIT)
 
 
 def is_air(c, pos):
@@ -494,7 +520,7 @@ def read_block(c, pos, cache=None):
         raise UnknownBlock("the block at %s matches none of BLOCK_CANDIDATES; add its id (and state) there rather than guess" % (pos,))
     nbt = None
     if spec not in AIR:
-        raw = nbt_of(c.block_data(pos))
+        raw = nbt_of(_block_data(c, pos))
         nbt = nbt_without_position(raw) if raw else None
     out = (spec, nbt)
     if cache is not None:
@@ -506,7 +532,7 @@ def same_block(c, pos, spec, nbt):
     """True when pos already holds that state and that NBT (compared canonically)."""
     if not _passed(c, pos, spec):
         return False
-    have = nbt_of(c.block_data(pos)) if nbt is not None else None
+    have = nbt_of(_block_data(c, pos)) if nbt is not None else None
     return canonical_nbt(have) == canonical_nbt(nbt)
 
 
@@ -517,10 +543,6 @@ def set_block(c, pos, spec, nbt=None):
     if spec.split("[")[0] not in AIR and _passed(c, pos, spec.split("[")[0]):
         retry_setblock(c, pos, "minecraft:air")
     retry_setblock(c, pos, spec + (nbt or ""))
-
-
-RETRIES = 5
-RETRY_WAIT = 1.0
 
 
 def retry_setblock(c, pos, spec, tries=None, wait=None, done=None):

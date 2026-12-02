@@ -772,6 +772,36 @@ class ProofScenario(unittest.TestCase):
         finally:
             world.RETRY_WAIT = real
 
+    def test_a_lost_reply_is_asked_again_not_taken_for_no(self):
+        # shakeout-24h-c (2026-12-02): the reply about a plain factory_block was lost, read as "no" to the first candidate, and
+        # the setup stopped on an "unknown" block that is the same in the good runs.
+        class Lossy(FakeServer):
+            def __init__(self, lost, reply=""):
+                FakeServer.__init__(self)
+                self.lost, self.reply = lost, reply
+            def command(self, text):
+                if text.startswith("execute if block") and self.lost > 0:
+                    self.lost -= 1
+                    self.sent.append(text)
+                    return self.reply
+                return FakeServer.command(self, text)
+        real, world.RETRY_WAIT = world.RETRY_WAIT, 0
+        try:
+            for reply in ("", "That position is not loaded"):
+                f = Lossy(2, reply)
+                f.put((1, 2, 3), "xkdeco:factory_block")
+                self.assertEqual(world.read_block(f, (1, 2, 3))[0], "xkdeco:factory_block")
+            f = Lossy(0)
+            f.put((1, 2, 3), "minecraft:stone")
+            self.assertFalse(world._passed(f, (1, 2, 3), "minecraft:dirt"))      # a real "no" is final: asked once
+            self.assertEqual(len(f.sent), 1)
+            f = Lossy(99)
+            with self.assertRaises(RuntimeError) as cm:
+                world._passed(f, (1, 2, 3), "minecraft:stone")
+            self.assertIn("(1, 2, 3)", str(cm.exception))
+        finally:
+            world.RETRY_WAIT = real
+
     def test_quiet_turtles_switches_off_turtles_only_and_the_build_does_it(self):
         server = ProofServer()
         turtles = [i for i, v in server.computers().items()
