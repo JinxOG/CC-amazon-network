@@ -1088,7 +1088,7 @@ MUTANTS = [
 
     # -- A lost JOB_ACK must not cost the job -----------------------------
     ("the heartbeat stops carrying the evidence", "central_server.lua",
-     [("        jobQueue.noteWorking(p.jobId, msg.from)\n        -- ACK only known turtles", "        -- ACK only known turtles")],
+     [('        jobQueue.noteWorking(p.jobId, msg.from)\n        jobQueue.recallCancelled(p.jobId, msg.from)\n', '        jobQueue.recallCancelled(p.jobId, msg.from)\n')],
      A_HB),
 
     ("the status update stops carrying the evidence", "central_server.lua",
@@ -1456,8 +1456,8 @@ MUTANTS = [
 
     ("this zone's own scans are ignored in favour of the fleet figure",
      "central_server.lua",
-     [("    if n == 0 then return ETA.UNKNOWN_ORE end\n    return total / n\n",
-       "    return ETA.UNKNOWN_ORE\n")], E_ZONEPR),
+     [('    local mean = (n == 0) and ETA.UNKNOWN_ORE or (total / n)\n',
+       '    local mean = ETA.UNKNOWN_ORE\n')], E_ZONEPR),
 
     ("a re-mine sector is charged for the survey's original view",
      "central_server.lua",
@@ -1742,7 +1742,7 @@ MUTANTS = [
 
     # -- An operator hold ---------------------------------------------------
     ('a held turtle is offered work', 'central_server.lua',
-     [('and fuelOk and blockedOk and updatingOk and heldOk then', 'and fuelOk and blockedOk and updatingOk then')], HO_HELD),
+     [('and fuelOk and blockedOk and updatingOk and heldOk and dockOk then', 'and fuelOk and blockedOk and updatingOk and dockOk then')], HO_HELD),
 
     ('a release does not clear the hold', 'central_server.lua',
      [('    state.operatorHolds[id] = nil\n    registry.saveHolds()\n', '    registry.saveHolds()\n')], HO_REL),
@@ -1805,7 +1805,7 @@ MUTANTS = [
      [('    t.reSendJobId = nil\n    local job = state.jobs[jid]\n', '    local job = state.jobs[jid]\n')], RS_ONCE),
 
     ('the held job is sent even when no longer this turtle\'s', 'central_server.lua',
-     [('    if job and job.assignedTo == id\n       and (job.status == JOB_STATUS.ASSIGNED or job.status == JOB_STATUS.IN_PROGRESS) then\n        sendTo(id, proto.MSG.JOB_ASSIGN', '    if job then\n        sendTo(id, proto.MSG.JOB_ASSIGN')], RS_GONE),
+     [("    if job and job.assignedTo == id\n       and (job.status == JOB_STATUS.ASSIGNED or job.status == JOB_STATUS.IN_PROGRESS) then\n        -- A DELIVERY'S RE-SENT JOB", "    if job then\n        -- A DELIVERY'S RE-SENT JOB")], RS_GONE),
 
     ('an ERROR heartbeat takes the held job', 'central_server.lua',
      [('if not t or not t.reSendJobId or status == proto.STATUS.ERROR then return end', 'if not t or not t.reSendJobId then return end')], RS_ERROR),
@@ -1915,13 +1915,13 @@ MUTANTS = [
 
     # -- A stuck turtle says so; the server flags it (2026-10-08) -------------
     ('a stuck turtle stays silent', 'turtle_base.lua',
-     [('        if tries % 6 == 1 then\n', '        if false then\n')], ST_TURTLE),
+     [('        if tries % 6 == 1 and _self.posFixed and _self.facingWhy == "atc" then\n', '        if false and _self.posFixed and _self.facingWhy == "atc" then\n'), ('        elseif tries % 6 == 1 then\n', '        elseif false then\n')], ST_TURTLE),
 
     ('a stuck turtle reports every 10 s', 'turtle_base.lua',
-     [('        if tries % 6 == 1 then\n', '        if true then\n')], ST_TURTLE),
+     [('        if tries % 6 == 1 and _self.posFixed and _self.facingWhy == "atc" then\n', '        if true and _self.posFixed and _self.facingWhy == "atc" then\n'), ('        elseif tries % 6 == 1 then\n', '        elseif true then\n')], ST_TURTLE),
 
     ("a stuck turtle's log lines stay aboard", 'turtle_base.lua',
-     [('            pcall(flushLogQueue)\n        end\n        sleep(10)\n', '        end\n        sleep(10)\n')], ST_TURTLE),
+     [('            pcall(flushLogQueue)\n            _self.saidStuckNoFix = true', '            _self.saidStuckNoFix = true')], ST_TURTLE),
 
     ('the server ignores a stuck report', 'central_server.lua',
      [('        registry.flagStuck(msg.from, p.detail)\n', '')], ST_SERVER),
@@ -2009,7 +2009,7 @@ MUTANTS = [
      [('        logWarn("GPS lost during facing detection. Facing UNKNOWN; not moving on a guess.")\n        _self.facingKnown = false\n        return false\n', '        _self.facingKnown = true\n        return true\n')], K_FACE),
 
     ('a boxed-in turtle claims a facing again (both guards gone)', 'turtle_base.lua',
-     [('    if not moved then\n        logWarn("Cannot detect facing — boxed in on all four sides. Facing UNKNOWN.")\n        _self.facingKnown = false\n        return false\n    end\n', ''), ('    else\n        _self.facingKnown = false\n        return false\n    end\n', '    end\n')], K_BOX),
+     [('    if not moved then\n        _measureTurns = nil\n        if claimed then base.atc.releaseAround(claimed) end\n        base.atc.stalled("boxed in on all four sides")\n        logWarn("Cannot detect facing — boxed in on all four sides. Facing UNKNOWN.")\n        _self.facingKnown = false\n        return false\n    end\n', ''), ('    else\n        _self.facingKnown = false\n        return false\n    end\n', '    end\n')], K_BOX),
 
     # -- Never fly on a guessed position (2026-10-05) ------------------------
     ('a fix is never recorded', 'turtle_base.lua',
@@ -2062,7 +2062,7 @@ MUTANTS = [
      [('                    and turtleWaits >= (dir == "down" and 6 or 20)\n', '                    and turtleWaits >= 6\n')], V_ORDER),
 
     ('a turtle steps sideways at the depot', 'turtle_base.lua',
-     [('                    and not base.nearDepot(_self.pos) then\n', '                    then\n')], V_DEPOT),
+     [('                    and not base.nearDepot(_self.pos) and not inBase then\n', '                    and not inBase then\n')], V_DEPOT),
 
     # Two guards stop the side-step digging a turtle -- the turtle check before
     # it and digGuarded inside it -- so removing either alone is an EQUIVALENT
@@ -2591,7 +2591,7 @@ MUTANTS = [
      [('    if off == 1 then\n        logWarn("Journal: 1 block from GPS',
        '    if off == -1 then\n        logWarn("Journal: 1 block from GPS')], GJ_ONE),
     ('the facing is never compared', "turtle_base.lua",
-     [('    local facingOk = claim.facing == nil or not _self.facingKnown or claim.facing == _self.facing\n',
+     [('    local facingOk = claim.facing == nil or not _self.facingKnown or claim.facing == booted\n',
        '    local facingOk = true\n')], GJ_PUT),
     ('a move with fuel one lower is taken as not having happened', "turtle_base.lua",
      [('    if now == j.fuel - 1 and facing then\n',
@@ -2639,8 +2639,8 @@ MUTANTS = [
      [('    if not ok then writeJournal(nil) end\n',
        '')], GJ_BLOCK),
     ('facing detection does not clear the facing first', "turtle_base.lua",
-     [('    _self.facingKnown = false\n\n    -- Try to move forward one step',
-       '\n    -- Try to move forward one step')], GJ_DETECT),
+     [('    -- must say so if the power goes mid-way (GPS 3).\n    _self.facingKnown = false\n',
+       '    -- must say so if the power goes mid-way (GPS 3).\n')], GJ_DETECT),
     ('a raw move comes back in the vertical bypass', "turtle_base.lua",
      [('        local moveLayer = function() return jMove(isUp and "up" or "down") end\n',
        '        local moveLayer = isUp and turtle.up or turtle.down\n')], GJ_PIN),

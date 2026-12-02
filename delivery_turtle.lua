@@ -262,7 +262,8 @@ local ok, err = pcall(base.run, function(job)
         return base.sendFailed("invalid destination params", false)
     end
     local d      = params.destination
-    base.setPartnerId(params.partnerId)
+    base.setPartnerId(params.partnerId, job.id)
+    base.setFollowGate(false)   -- on once its support is out with it (below)
 
     -- ── Step 1: Queue with warehouse, depart immediately ─────────────────────
     -- Send ITEM_REQUEST to get a queue slot. Turtle carries only the entangled
@@ -309,10 +310,15 @@ local ok, err = pcall(base.run, function(job)
 
     -- ── Step 2: Depart depot via dispatch hole ────────────────────────────────
 
+    base.setDepartDest(d)           -- its path near the base is booked with its way out ((D))
     local ok, err = base.depart()
+    base.setDepartDest(nil)
     if not ok then
         return base.sendFailed("departure_failed: " .. (err or "?"), true)
     end
+    -- Out with its support: from here it never steps into a chunk its support is
+    -- not in the edge of (base.awaitSupportInChunk; chunky radius 0).
+    base.setFollowGate(true)
 
     -- ── Step 3: Travel underground to destination X,Z ─────────────────────────
 
@@ -326,6 +332,10 @@ local ok, err = pcall(base.run, function(job)
 
     -- ── Step 4: Ascend to delivery Y ─────────────────────────────────────────
 
+    -- Not ASCENDING until its support stands in this chunk: told to hold, it holds
+    -- where it is, and node_234 held 21 blocks back while node_221 climbed out of
+    -- the one chunk it loads (T2 shakeout-payload-e).
+    if base.getPartnerId() then base.awaitSupportInChunk("before ascending") end
     local savedPartnerId = base.getPartnerId()
     base.setPartnerId(nil)
     if savedPartnerId then
@@ -441,6 +451,9 @@ local ok, err = pcall(base.run, function(job)
             local pos = msg.payload.position or "?"
             print(string.format("[WH] Queue position: %s", tostring(pos)))
             base.sendProgress("Queue position: " .. tostring(pos))
+            -- In line, the warehouse says: not a reason to give up (T2 w3-track-170-a: two deliveries
+            -- queued 4th and 5th timed out at their destinations). Its wait starts again.
+            deadline = os.epoch("utc") / 1000 + 600
         elseif msg.type == proto.MSG.CHESTS_READY then
             chestCount  = msg.payload.count or 1
             chestsReady = true
@@ -591,7 +604,12 @@ local ok, err = pcall(base.run, function(job)
         print("Warning: could not fully descend — attempting return anyway")
     end
 
-    if savedPartnerId and not base.isRecalled() then
+    -- RECALLED OR NOT, ITS SUPPORT COMES HOME WITH IT (sim w3_pair_server_crash). Recalled at
+    -- its destination ("RECALL: BATCH_DONE timeout" in a server crash) it went home without a
+    -- word to its support, which cannot dig: told only 2.5 min later ("job_cancelled"), the
+    -- support found the holding line behind rock and walked back the way it came, into the
+    -- job's next pair. Its support is told it has descended, and is brought home (R3).
+    if savedPartnerId then
         base.setPartnerId(savedPartnerId)
         base.signalPartner(proto.MSG.DESCENDED, {})
     end
@@ -606,6 +624,7 @@ local ok, err = pcall(base.run, function(job)
     -- ── CHECKPOINT 4: ARRIVAL ────────────────────────────────────────────────
     checkEC("ARRIVAL", false)
 
+    base.setFollowGate(false)
     if not base.isRecalled() then
         base.sendComplete({ destination = d })
     end

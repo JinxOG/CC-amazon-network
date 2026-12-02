@@ -30,7 +30,7 @@ local function supportJob(job)
     -- dest is passed from the dispatcher for informational use; navigation is
     -- handled by following the delivery turtle's POSITION_UPDATE broadcasts.
 
-    base.setPartnerId(partnerId)
+    base.setPartnerId(partnerId, masterJobId)
     base.setStatus(proto.STATUS.WORKING, job.id)
 
     -- Mining no longer uses a support turtle: since v1.9.0 the miner carries its
@@ -65,8 +65,11 @@ local function supportJob(job)
     local deadline = os.epoch("utc") / 1000 + holeTimeout
     while os.epoch("utc") / 1000 < deadline do
         if base.isServerDown() then
-            deadline = os.epoch("utc") / 1000 + holeTimeout   -- freeze while server unreachable
-            sleep(2)
+            -- Frozen while the server is unreachable -- and still listening: a sleep(2) here
+            -- ate the one HOLE_READY its delivery sent, admitted with the server down, while
+            -- the control loop slept between registration retries; its 180 s ran out with its
+            -- delivery at the hole (sim w3_admitted_server_down).
+            deadline = os.epoch("utc") / 1000 + holeTimeout
         end
         -- base.receive, not proto.receive: proto.receive returned the first
         -- message of ANY type and the type tests below discarded the rest --
@@ -178,7 +181,7 @@ local function supportJob(job)
             -- since its own crash (T2 shakeout-side-e, 02:13:29).
             local silent = (os.epoch("utc") - heardAt) / 1000
             if silent > PARTNER_SILENT_S then
-                print(string.format("Partner silent %ds -- taken for gone. Returning to dock.", math.floor(silent)))
+                print(string.format("Partner %s silent %ds -- taken for gone. Returning to dock.", tostring(partnerId), math.floor(silent)))
                 break
             end
 
@@ -190,15 +193,24 @@ local function supportJob(job)
             -- way again. DESCENDED is sent once: lost in a radio loss, the support
             -- held on, its delivery went home alone and out of range, and the support
             -- went home alone 300 s later (sim w3_side_atc, node_55).
+            -- ITS DELIVERY AT A CHUNK'S EDGE (base.awaitSupportInChunk): up behind it by
+            -- its own cells, then where it stands. It only asks while travelling, so this
+            -- is also its DESCENDED, as a position heard while holding is (R4).
+            if msg.type == proto.MSG.SUPPORT_WHERE then
+                ascending = false
+                base.followPartner(msg.payload)
+                local p = base.getPos()
+                base.signalPartnerDirect(proto.MSG.SUPPORT_HERE, partnerId, { x = p.x, y = p.y, z = p.z })
+            end
             if msg.type == proto.MSG.POSITION_UPDATE and ascending then
                 ascending = false
                 print("Delivery moving again -- resuming follow (its DESCENDED did not reach me)")
             end
             if msg.type == proto.MSG.POSITION_UPDATE and not ascending then
-                -- Move to where delivery just was (1 block behind)
-                local prev = msg.payload.prev
-                if prev and type(prev.x) == "number" and type(prev.y) == "number" and type(prev.z) == "number" then
-                    base.move.to(prev.x, prev.y, prev.z)
+                -- To where delivery just was (1 block behind), by its own cells (base.followPartner)
+                local pl = msg.payload
+                if type(pl) == "table" and (type(pl.tail) == "table" or type(pl.prev) == "table") then
+                    base.followPartner(pl)
                 else
                     print("[SUPPORT] Invalid POSITION_UPDATE payload, skipping move")
                 end

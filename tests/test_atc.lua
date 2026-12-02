@@ -697,4 +697,246 @@ return {
         assert_eq(still.ok, false, "a report that does not say where it stands lets nothing go")
         assert_eq(freed.ok, true, "out of the base: DH is free (" .. tostring(freed.why) .. ")")
     end,
+
+    -- 2026-11-18 (T2 shakeout-payload-c): docked miner node_453 measured its facing, claiming the section beside its
+    -- dock (N4) for the turn; the ATC_LEAVE that let it go was lost, and the one-off claim -- no booking behind it --
+    -- was never healed by its reports nor swept (every message it sent kept it alive). 8 bay-4 miners could never
+    -- claim N4 to measure theirs, and were decommissioned. A report heals ALL of a turtle's holds, one-off ones too.
+    ["a report from outside the base ends a one-off claim too, not only a booking"] = function(assert_eq)
+        local core, st, t = live()
+        assert_eq(core.handle(st, "a", { op = "enter", sec = "N4" }, t).ok, true, "a turtle on its dock claims N4 for a turn")
+        local blocked = core.handle(st, "b", { op = "enter", sec = "N4" }, t + 500).ok
+        core.handle(st, "a", { op = "report", out = true, route = {} }, t + 1000)   -- its ATC_LEAVE lost; it says it is out
+        local after = core.handle(st, "b", { op = "enter", sec = "N4" }, t + 2000)
+        assert_eq(blocked, false, "while claimed, nobody else gets N4")
+        assert_eq(after.ok, true, "out: N4 is free (" .. tostring(after.why) .. ")")
+    end,
+
+    -- DT, the dispatch tunnel near the base (Head Engineer ruling, 2026-11-24): one party in it at a time. A
+    -- departing pair holds it from the dispatch hole until each of them is out of the zone; a turtle walking back
+    -- the departures' tunnel waits for it. Its heals are the one-off claims': a report that does not say DT --
+    -- a rebooted turtle has forgotten it is in there -- lets it go.
+    ["a departure holds the dispatch tunnel; a turtle walking back waits for it"] = function(assert_eq)
+        local core, st, t = live()
+        local d = core.handle(st, "d", { op = "request", route = { "DH", "DT" } }, t)
+        core.handle(st, "d", { op = "enter", sec = "DH" }, t + 100)
+        core.handle(st, "d", { op = "enter", sec = "DT" }, t + 200)
+        core.handle(st, "d", { op = "leave", sec = "DH" }, t + 300)
+        local back = core.handle(st, "r", { op = "request", route = { "DT", "DH" } }, t + 400)
+        core.handle(st, "d", { op = "leave", sec = "DT" }, t + 500)                 -- out of the zone
+        local after = core.handle(st, "r", { op = "request", route = { "DT", "DH" } }, t + 600)
+        assert_eq(d.ok, true, "the departure is let out")
+        assert_eq(back.ok, false, "while it is in the tunnel, the turtle walking back is not let in")
+        assert_eq(after.ok, true, "out of the zone, the tunnel is free (" .. tostring(after.why) .. ")")
+    end,
+
+    -- Sim w3_retrace_head_on: at the foot of the dispatch shaft a departure gives its way out back (atc.finish) one
+    -- step before the tunnel; that took DT with it, and the pair walked the tunnel without it. It keeps DT.
+    ["a departure done with its way out keeps the dispatch tunnel it has not reached yet"] = function(assert_eq)
+        local core, st, t = live()
+        core.handle(st, "d", { op = "request", route = { "W1", "DH", "DT" } }, t)
+        core.handle(st, "d", { op = "enter", sec = "W1" }, t + 100)
+        core.handle(st, "d", { op = "enter", sec = "DH" }, t + 200)
+        core.handle(st, "d", { op = "leave", sec = "W1" }, t + 300)
+        core.handle(st, "d", { op = "cancel", cur = "DH", keep = "DT" }, t + 400)   -- at the shaft's foot
+        local back = core.handle(st, "r", { op = "request", route = { "DT" } }, t + 500)   -- DT alone: DH is held anyway
+        local w1 = core.handle(st, "x", { op = "enter", sec = "W1" }, t + 600)
+        local into = core.handle(st, "d", { op = "enter", sec = "DT", cur = "DH" }, t + 700)
+        assert_eq(back.ok, false, "the turtle walking back is not let in (" .. tostring(back.why) .. ")")
+        assert_eq(w1.ok, true, "what it left behind is free")
+        assert_eq(into.ok, true, "and it steps into the tunnel it kept (" .. tostring(into.why) .. ")")
+    end,
+
+    ["a report that does not say DT lets go of the dispatch tunnel"] = function(assert_eq)
+        local core, st, t = live()
+        core.handle(st, "d", { op = "request", route = { "DH", "DT" } }, t)
+        core.handle(st, "d", { op = "enter", sec = "DH" }, t + 100)
+        core.handle(st, "d", { op = "enter", sec = "DT" }, t + 200)
+        core.handle(st, "d", { op = "leave", sec = "DH" }, t + 300)
+        local before = core.handle(st, "r", { op = "request", route = { "DT", "DH" } }, t + 400).ok
+        core.handle(st, "d", { op = "report", route = {} }, t + 1000)               -- rebooted out there: it says nothing of DT
+        local after = core.handle(st, "r", { op = "request", route = { "DT", "DH" } }, t + 1100)
+        assert_eq(before, false, "held while it was in there")
+        assert_eq(after.ok, true, "let go on its report (" .. tostring(after.why) .. ")")
+    end,
+
+    ["a report from inside the dispatch tunnel keeps it"] = function(assert_eq)
+        local core, st, t = live()
+        core.handle(st, "d", { op = "request", route = { "DH", "DT" } }, t)
+        core.handle(st, "d", { op = "enter", sec = "DH" }, t + 100)
+        core.handle(st, "d", { op = "enter", sec = "DT" }, t + 200)
+        core.handle(st, "d", { op = "leave", sec = "DH" }, t + 300)
+        core.handle(st, "d", { op = "report", cur = "DT", route = { "DT" } }, t + 1000)
+        local r = core.handle(st, "r", { op = "request", route = { "DT", "DH" } }, t + 1100)
+        assert_eq(r.ok, false, "still held (" .. tostring(r.why) .. ")")
+    end,
+
+    -- (D), PATH-SCOPED BOOKINGS (Head Engineer ruling, 2026-11-24; sim w3_pair_server_crash and T2 payload-g: a
+    -- support walking back the departures' tunnel met a pair coming out, head-on, two turtles that cannot dig).
+    -- A booking may carry the cells it will walk in the zone near the base (its corners); a request whose path
+    -- shares a cell with another party's is held until those cells are walked past.
+    ["a path shared with another party's waits; one that shares no cell goes"] = function(assert_eq)
+        local core, st, t = live()
+        local back = { { x = 196, y = 60, z = -2766 }, { x = 196, y = 60, z = -2813 }, { x = 150, y = 60, z = -2813 } }
+        local r = core.handle(st, "r", { op = "request", route = { "DH" }, path = back }, t)
+        local same = core.handle(st, "d", { op = "request", route = { "S1" },
+            path = { { x = 144, y = 60, z = -2813 }, { x = 196, y = 60, z = -2813 }, { x = 196, y = 60, z = -2770 } } }, t + 100)
+        local other = core.handle(st, "e", { op = "request", route = { "S2" },
+            path = { { x = 140, y = 60, z = -2830 }, { x = 120, y = 60, z = -2830 } } }, t + 200)
+        assert_eq(r.ok, true, "the turtle walking back is let in")
+        assert_eq(same.ok, false, "a departure along the same cells waits (" .. tostring(same.why) .. ")")
+        assert_eq(tostring(same.why):find("path", 1, true) ~= nil, true, "and is told why")
+        assert_eq(other.ok, true, "a departure that shares no cell goes (" .. tostring(other.why) .. ")")
+    end,
+
+    ["cells walked past are let go, by the walker's own word"] = function(assert_eq)
+        local core, st, t = live()
+        local back = { { x = 196, y = 60, z = -2766 }, { x = 196, y = 60, z = -2813 }, { x = 150, y = 60, z = -2813 } }
+        core.handle(st, "r", { op = "request", route = { "DH" }, path = back }, t)
+        local col = { { x = 196, y = 60, z = -2780 }, { x = 196, y = 60, z = -2770 } }        -- part of its column
+        local before = core.handle(st, "d", { op = "request", route = { "S1" }, path = col }, t + 100).ok
+        core.handle(st, "r", { op = "path", walked = 47 }, t + 200)                -- down its column to the corner
+        local after = core.handle(st, "d", { op = "request", route = { "S1" }, path = col }, t + 300)
+        local row = core.handle(st, "e", { op = "request", route = { "S2" },
+            path = { { x = 160, y = 60, z = -2813 }, { x = 160, y = 60, z = -2800 } } }, t + 400)
+        assert_eq(before, false, "its column is held while it is still to walk it")
+        assert_eq(after.ok, true, "walked past, it is free (" .. tostring(after.why) .. ")")
+        assert_eq(row.ok, false, "the row still ahead of it stays held")
+    end,
+
+    ["a detour is added to a path only where no other party's path is"] = function(assert_eq)
+        local core, st, t = live()
+        core.handle(st, "r", { op = "request", route = { "DH" }, path = { { x = 196, y = 60, z = -2790 }, { x = 196, y = 60, z = -2800 } } }, t)
+        core.handle(st, "d", { op = "request", route = { "S2" }, path = { { x = 170, y = 60, z = -2813 }, { x = 180, y = 60, z = -2813 } } }, t + 100)
+        local free = core.handle(st, "d", { op = "pathadd", cells = { { x = 175, y = 61, z = -2813 } } }, t + 200)
+        local taken = core.handle(st, "d", { op = "pathadd", cells = { { x = 196, y = 60, z = -2795 } } }, t + 300)
+        assert_eq(free.ok, true, "a free detour cell is added")
+        assert_eq(taken.ok, false, "one on another party's path is refused (" .. tostring(taken.why) .. ")")
+    end,
+
+    ["a report that does not say it is on its path lets the path go; one that does keeps it"] = function(assert_eq)
+        local core, st, t = live()
+        local back = { { x = 196, y = 60, z = -2766 }, { x = 196, y = 60, z = -2813 } }
+        local probe = { { x = 196, y = 60, z = -2790 }, { x = 196, y = 60, z = -2780 } }
+        core.handle(st, "r", { op = "request", route = { "DH" }, path = back }, t)
+        core.handle(st, "r", { op = "report", route = {}, onPath = true }, t + 100)
+        local kept = core.handle(st, "d", { op = "request", route = { "S1" }, path = probe }, t + 200).ok
+        core.handle(st, "r", { op = "report", route = {} }, t + 300)                 -- rebooted: it says nothing of a path
+        local gone = core.handle(st, "d", { op = "request", route = { "S1" }, path = probe }, t + 400)
+        assert_eq(kept, false, "on its path: kept")
+        assert_eq(gone.ok, true, "a report that does not say so lets it go (" .. tostring(gone.why) .. ")")
+    end,
+
+    -- Sim w3_retrace_head_on on (D)'s first cut: an east-bound pair waited "busy at path of node_33" behind a pair
+    -- going west. Turtles going the same way cannot meet head-on: only a way out and a way back hold each other.
+    ["two ways out share cells without holding each other; a way out and a way back do"] = function(assert_eq)
+        local core, st, t = live()
+        local row = { { x = 150, y = 60, z = -2813 }, { x = 190, y = 60, z = -2813 } }
+        core.handle(st, "a", { op = "request", route = { "S1" }, path = row, pathKind = "out" }, t)
+        local b = core.handle(st, "b", { op = "request", route = { "S2" }, path = row, pathKind = "out" }, t + 100)
+        local r = core.handle(st, "r", { op = "request", route = { "S3" }, path = { row[2], row[1] }, pathKind = "back" }, t + 200)
+        assert_eq(b.ok, true, "a second way out along the same row goes (" .. tostring(b.why) .. ")")
+        assert_eq(r.ok, false, "a way back along it waits (" .. tostring(r.why) .. ")")
+    end,
+
+    -- The hold-and-wait at the shaft's foot (Head Engineer, 2026-11-24): a turtle walking back holds its corridor
+    -- cell and wants DH; a departure wants DH and its way out through that cell. A departure's DH and its path are
+    -- granted together or not at all, and the walker's climb carries the cell it stands in, so it keeps it.
+    ["at the shaft's foot a departure is refused holding nothing, the walker climbs first, the departure after"] = function(assert_eq)
+        local core, st, t = live()
+        local foot = { x = 144, y = 60, z = -2813 }
+        local walker = core.handle(st, "w", { op = "request", route = {},
+            path = { { x = 190, y = 60, z = -2813 }, foot }, pathKind = "back" }, t)
+        core.handle(st, "w", { op = "path", walked = 45 }, t + 100)          -- at the foot, its cell its own
+        local dep = core.handle(st, "d", { op = "request", route = { "S1", "J1", "W1", "DH" },
+            path = { foot, { x = 190, y = 60, z = -2813 } }, pathKind = "out" }, t + 200)
+        local heldByD = 0
+        for _, x in pairs(st.res) do if x.id == "d" then heldByD = heldByD + 1 end end
+        local other = core.handle(st, "x", { op = "enter", sec = "DH" }, t + 300)    -- DH is not the departure's
+        core.handle(st, "x", { op = "leave", sec = "DH" }, t + 350)
+        local climb = core.handle(st, "w", { op = "request", route = { "DH", "W1" },
+            path = { foot }, pathKind = "back" }, t + 400)
+        local dep2 = core.handle(st, "d", { op = "request", route = { "S1", "J1", "W1", "DH" },
+            path = { foot, { x = 190, y = 60, z = -2813 } }, pathKind = "out" }, t + 500)
+        core.handle(st, "w", { op = "cancel" }, t + 600)                       -- home inside: all of it given back
+        local dep3 = core.handle(st, "d", { op = "request", route = { "S1", "J1", "W1", "DH" },
+            path = { foot, { x = 190, y = 60, z = -2813 } }, pathKind = "out" }, t + 700)
+        assert_eq(walker.ok, true, "the walker is let in on its way back")
+        assert_eq(dep.ok, false, "a departure through its cell is refused (" .. tostring(dep.why) .. ")")
+        assert_eq(heldByD, 0, "and holds nothing: not DH, not a path")
+        assert_eq(other.ok, true, "DH stays free for others")
+        assert_eq(climb.ok, true, "the walker is let up the shaft next (" .. tostring(climb.why) .. ")")
+        assert_eq(dep2.ok, false, "the departure still waits while it climbs (" .. tostring(dep2.why) .. ")")
+        assert_eq(dep3.ok, true, "and goes after it (" .. tostring(dep3.why) .. ")")
+    end,
+
+    -- Sim w3_atc_leave_lost on (D): a departure's ATC_LEAVE for DH was lost, and on its path it sent no "out" report
+    -- (that would have dropped its path too), so DH stayed booked and the next pair waited. Out on its path, it says
+    -- both: its sections go, its path stays.
+    ["a report from outside the base on its path lets the sections go and keeps the path"] = function(assert_eq)
+        local core, st, t = live()
+        core.handle(st, "d", { op = "request", route = { "W1", "DH" },
+            path = { { x = 150, y = 60, z = -2813 }, { x = 190, y = 60, z = -2813 } }, pathKind = "out" }, t)
+        core.handle(st, "d", { op = "enter", sec = "W1" }, t + 100)
+        core.handle(st, "d", { op = "enter", sec = "DH" }, t + 200)          -- its leave for DH is lost
+        core.handle(st, "d", { op = "report", out = true, route = {}, onPath = true }, t + 1000)
+        local dh = core.handle(st, "x", { op = "enter", sec = "DH" }, t + 1100)
+        local back = core.handle(st, "r", { op = "request", route = {},
+            path = { { x = 190, y = 60, z = -2813 }, { x = 160, y = 60, z = -2813 } }, pathKind = "back" }, t + 1200)
+        assert_eq(dh.ok, true, "DH is free (" .. tostring(dh.why) .. ")")
+        assert_eq(back.ok, false, "its path still holds a way back off its cells (" .. tostring(back.why) .. ")")
+    end,
+
+    -- Sim w3_side_atc on (D): node_52, walking back, stood at 142,60,-2813 beside the shaft's foot asking for its climb;
+    -- refused (J1 was taken), it held nothing -- asking anew lets the old go -- and node_36 was let out with a path
+    -- through that cell, came down the shaft into it, and was stuck. A turtle standing in the zone holds the cell it
+    -- stands in, refused or not.
+    ["refused, a turtle walking back still holds the cell it stands in"] = function(assert_eq)
+        local core, st, t = live()
+        core.handle(st, "o", { op = "enter", sec = "J1" }, t)                    -- someone else holds J1
+        local here = { x = 142, y = 60, z = -2813 }
+        local climb = core.handle(st, "w", { op = "request", route = { "DH", "J1" },
+            path = { here }, pathKind = "back", pathStanding = true }, t + 100)
+        local dep = core.handle(st, "d", { op = "request", route = { "S1" },
+            path = { { x = 142, y = 60, z = -2813 }, { x = 120, y = 60, z = -2813 } }, pathKind = "out" }, t + 200)
+        core.handle(st, "w", { op = "request", route = { "DH", "J1" }, path = { here }, pathKind = "back", pathStanding = true }, t + 300)
+        local dep2 = core.handle(st, "d", { op = "request", route = { "S1" },
+            path = { { x = 142, y = 60, z = -2813 }, { x = 120, y = 60, z = -2813 } }, pathKind = "out" }, t + 400)
+        assert_eq(climb.ok, false, "its climb waits for J1 (" .. tostring(climb.why) .. ")")
+        assert_eq(dep.ok, false, "a departure through the cell it stands in is refused (" .. tostring(dep.why) .. ")")
+        assert_eq(dep2.ok, false, "and still after it asks again (" .. tostring(dep2.why) .. ")")
+    end,
+
+    -- T2 shakeout-payload-h: node_369 and node_377, on bay 2 row A's docks, waited "atc_wait: ... (... busy)" to the end
+    -- of the run; the refusal named neither the section nor who held it (N2, in node_397's stale hold).
+    ["a one-step refusal names the section and who holds it"] = function(assert_eq)
+        local core, st, t = live()
+        core.handle(st, "node_397", { op = "enter", sec = "N2" }, t)
+        local r = core.handle(st, "node_369", { op = "enter", sec = "N2" }, t + 100)
+        assert_eq(r.ok, false, "refused")
+        assert_eq(r.why, "busy at N2 (node_397)", "and says where and whose (" .. tostring(r.why) .. ")")
+    end,
+
+    -- T2 shakeout-payload-h: two physical turtles carried id 397 and the ATC held the arrivals chain for the pair.
+    -- On the server's ATC_BAN (duplicate_id) the ATC drops every booking of that id and refuses it from then on.
+    ["a banned id loses its bookings and is refused new ones"] = function(assert_eq)
+        local core, st, t = live()
+        assert_eq(core.handle(st, "node_397", { op = "enter", sec = "N2" }, t).ok, true, "it holds N2")
+        core.ban(st, "node_397")
+        assert_eq(core.handle(st, "node_369", { op = "enter", sec = "N2" }, t + 100).ok, true, "N2 is free for another")
+        core.handle(st, "node_369", { op = "leave", sec = "N2" }, t + 200)
+        local r = core.handle(st, "node_397", { op = "enter", sec = "N2" }, t + 300)
+        assert_eq(r.ok, false, "the banned id is refused")
+        assert_eq(r.why, "refused: duplicate id", "and told why (" .. tostring(r.why) .. ")")
+        local q = core.handle(st, "node_397", { op = "request", route = DEPART3 }, t + 400)
+        assert_eq(q.ok, false, "a route too (" .. tostring(q.why) .. ")")
+    end,
+
+    ["an unbanned id is let in again"] = function(assert_eq)
+        local core, st, t = live()
+        core.ban(st, "node_397")
+        core.unban(st, "node_397")
+        local r = core.handle(st, "node_397", { op = "enter", sec = "N2" }, t)
+        assert_eq(r.ok, true, "let in (" .. tostring(r.why) .. ")")
+    end,
 }

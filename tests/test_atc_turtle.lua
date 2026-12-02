@@ -17,7 +17,420 @@ local function fresh()
     return base, sent
 end
 
+-- A docked turtle whose facing check the ATC refuses at boot (T2 shakeout-payload-g, 01:44: 9 docked turtles raised
+-- NEEDS HANDS on the first refusal, after the restart, and were granted 3-4 s later). Hands do not help a turtle the
+-- ATC holds: a refusal still standing a minute on says "atc_wait", never stuck_no_fix (Head Engineer, 2026-11-24).
+local function refusedAtBoot(grantAfterNaps)
+    -- bay 4 row A's dock (node_441's): in no section, N4 beside it
+    local c = stub.install({ pos = { x = 197, y = 67, z = -2797, facing = 0 } })
+    gps = { locate = function() return c.pos.x, c.pos.y, c.pos.z end }
+    package.loaded["turtle_base"] = nil
+    package.loaded["geofence"] = nil
+    local base = require("turtle_base")
+    local sent = {}
+    peripheral.find = function()
+        return { transmit = function(ch, rr, body) sent[#sent + 1] = tostring(body) end,
+                 open = function() end, isOpen = function() return true end, close = function() end }
+    end
+    base.recoverModem()
+    local atc = base.atc
+    atc.ENABLED = true
+    atc.ensure = function() return true end
+    base.gpsSync()
+    base.setFacingUnknownForTest()
+    local naps, savedSleep, savedAsk = 0, sleep, atc.ask
+    sleep = function() naps = naps + 1 end
+    atc.ask = function(t, payload)
+        if naps < grantAfterNaps then return { ok = false, why = "busy at S1" } end
+        return { ok = true }
+    end
+    base.waitForPositionFix("test")
+    sleep, atc.ask = savedSleep, savedAsk
+    local function count(needle)
+        local n = 0
+        for _, b in ipairs(sent) do if b:find(needle, 1, true) then n = n + 1 end end
+        return n
+    end
+    return count
+end
+
+-- A turtle on the return row (R3, 191,67,-2801) asks the ATC for its way home, refused every time, for 120 s of
+-- wall clock (sleep moves it 3 s). Returns how many recovery_wait reports reached the server, and whether the
+-- refusal's "Still waiting" log line was shipped.
+local function waitInRecovery(running)
+    local base, sent = fresh()
+    local atc = base.atc
+    atc.ENABLED = true
+    atc.ensure = function() return true end
+    base.setPosForTest({ x = 191, y = 67, z = -2801 })
+    base.setRunningForTest(running)
+    local savedAsk, savedSleep, savedEpoch, savedClock = atc.ask, sleep, os.epoch, os.clock
+    local clock, calls = 5000000, 0
+    os.epoch = function() return clock end
+    os.clock = function() return clock / 1000 end
+    atc.ask = function() return { ok = false, why = "busy at R3 (node_451)" } end
+    sleep = function(s) clock = clock + 3000 end
+    local ok, err = pcall(atc.book, { { x = 150, y = 67, z = -2801 } }, "route home",
+        function() calls = calls + 1; return calls > 40 and "test over" or nil end)
+    atc.ask, sleep, os.epoch, os.clock = savedAsk, savedSleep, savedEpoch, savedClock
+    assert(ok, tostring(err))
+    local n, shipped = 0, false
+    for _, b in ipairs(sent) do
+        if b:find("recovery_wait: ", 1, true) and b:find("STATUS_UPDATE", 1, true) then n = n + 1 end
+        if b:find("Still waiting", 1, true) and b:find("LOG", 1, true) then shipped = true end
+    end
+    return n, shipped
+end
+
 return {
+    -- T2 shakeout-payload-g (2026-11-24): the ATC admitted pair node_225 + node_221 at 02:53:05; the server then dropped
+    -- out and node_221 paused on its dock ("Server unreachable -- pausing") -- a dock is in no section, so the
+    -- server-down hold applied -- while its booking held DH J1 N1 W1 and every departure behind it for 10 minutes.
+    -- A turtle holding an admitted booking does not pause for the server: the ATC is the authority in the base
+    -- (ATC card, requirement 7), as it already is for a turtle standing in a section.
+    ["a turtle holding an admitted booking does not pause on its dock while the server is down"] = function(assert_eq)
+        local base = fresh()
+        local atc = base.atc
+        atc.ENABLED = true
+        base.setPosForTest({ x = 153, y = 67, z = -2806 })        -- its dock: in no section
+        base.setServerDownForTest(true)
+        atc.route = { "S1", "J1", "W1", "DH" }                       -- admitted
+        local savedAsk = atc.ask
+        atc.ask = function() return { ok = true } end                -- the ATC lets each step in
+        local naps, savedSleep = 0, sleep
+        sleep = function() naps = naps + 1; if naps > 50 then error("paused for the server", 0) end end
+        local ok, err = pcall(base.move.forward)
+        sleep, atc.ask = savedSleep, savedAsk
+        assert_eq(ok, true, "it moved (" .. tostring(err) .. ")")
+        assert_eq(naps < 5, true, "without pausing (" .. naps .. " naps)")
+    end,
+
+    ["with no booking, a docked turtle still pauses while the server is down"] = function(assert_eq)
+        local base = fresh()
+        local atc = base.atc
+        atc.ENABLED = true
+        base.setPosForTest({ x = 153, y = 67, z = -2806 })
+        base.setServerDownForTest(true)
+        atc.route = nil
+        local naps, savedSleep = 0, sleep
+        sleep = function() naps = naps + 1; if naps > 10 then error("paused for the server", 0) end end
+        local ok, err = pcall(base.move.forward)
+        sleep = savedSleep
+        assert_eq(ok, false, "it holds")
+        assert_eq(tostring(err):find("paused for the server", 1, true) ~= nil, true, "for the server (" .. tostring(err) .. ")")
+    end,
+
+    -- Sim w3_side_atc on 0c1b875: working through a server outage now, node_35 finished job_0050 with the server
+    -- down; its JOB_COMPLETE, sent once, was lost; the server re-linked it to the job, which stayed open for good and
+    -- held its destination: two later orders there were never sent. A JOB_COMPLETE is repeated until acknowledged,
+    -- as a JOB_FAILED is.
+    ["a JOB_COMPLETE is repeated until the server acknowledges it"] = function(assert_eq)
+        local base, sent = fresh()
+        local proto = require("protocol")
+        base.setStatus(proto.STATUS.WORKING, "job_0050")
+        base.sendComplete({})
+        local function count()
+            local n = 0
+            for _, b in ipairs(sent) do if b:find('type = "JOB_COMPLETE"', 1, true) or b:find('type="JOB_COMPLETE"', 1, true) then n = n + 1 end end
+            return n
+        end
+        local first = count()
+        local t0 = os.epoch("utc")
+        base.keepFails(t0 + 11000)
+        local again = count()
+        base._firstSight(proto.encode(proto.MSG.JOB_COMPLETE_ACK, "server", "x", { jobId = "job_0050" }))
+        base.keepFails(t0 + 22000)
+        local after = count()
+        assert_eq(first, 1, "sent once")
+        assert_eq(again, 2, "sent again 10 s on, unanswered")
+        assert_eq(after, 2, "and no more once acknowledged")
+    end,
+
+    -- T2 shakeout-payload-h: two physical turtles carried id 397 (a kill-restart with no save). The server tells that
+    -- id PARK (duplicate_id); both copies hear it, and neither takes another step until a person has seen to it.
+    ["a turtle told PARK takes no step"] = function(assert_eq)
+        local base, sent = fresh()
+        local proto = require("protocol")
+        base._firstSight(proto.encode(proto.MSG.PARK, "server", base.getSelfId(),
+            { reason = "duplicate_id: node_9 heard at 238,200,-2780 and 239,200,-2780" }))
+        local naps, savedSleep = 0, sleep
+        sleep = function() naps = naps + 1; if naps > 20 then error("still parked", 0) end end
+        local ok, err = pcall(base.move.forward)
+        sleep = savedSleep
+        base.flushLogs()
+        local warned = 0
+        for _, b in ipairs(sent) do if b:find("PARKED: duplicate_id", 1, true) then warned = warned + 1 end end
+        assert_eq(ok, false, "it did not move")
+        assert_eq(tostring(err), "still parked", "it waits, parked (" .. tostring(err) .. ")")
+        assert_eq(warned >= 1, true, "and says so (" .. warned .. ")")
+    end,
+
+    -- T2 shakeout-payload-i: three copies of node_215 waited 46 min in boot recovery's ATC booking loop, before base.run,
+    -- and sent the server nothing -- no report, no log line: the server pruned node_215 as offline and its duplicate
+    -- check never saw the copies. A wait before the control loop runs tells the server, every 20 s, and ships its log.
+    ["a wait before the control loop runs reports to the server"] = function(assert_eq)
+        local n, quiet = waitInRecovery(false)
+        assert_eq(n >= 4, true, "it says so every 20 s (" .. n .. " reports in 120 s)")
+        assert_eq(quiet, true, "and its log lines are shipped")
+    end,
+
+    ["a wait with the control loop running leaves reporting to the heartbeat"] = function(assert_eq)
+        local n = waitInRecovery(true)
+        assert_eq(n, 0, "no extra reports (" .. n .. ")")
+    end,
+
+    -- Sim w3_side_atc on 4d2617c (2026-11-24): node_56's support job was cancelled in a radio blackout it never heard;
+    -- carrying on, it timed out and sent its old partner node_34 a JOB_ABORT. node_34, on another job with another
+    -- support (node_55), took it and ended job_0041 at its destination. A JOB_ABORT from a turtle is taken only from
+    -- its current partner.
+    ["a JOB_ABORT from a turtle that is not its partner is not taken"] = function(assert_eq)
+        local base = fresh()
+        local proto = require("protocol")
+        base.setPartnerId("node_55")
+        base.setStatus(proto.STATUS.WORKING, "job_0041")
+        local stale   = base._firstSight(proto.encode(proto.MSG.JOB_ABORT, "node_56", base.getSelfId(), { reason = "no_hole_ready_from_delivery" }))
+        local partner = base._firstSight(proto.encode(proto.MSG.JOB_ABORT, "node_55", base.getSelfId(), { reason = "x" }))
+        local server  = base._firstSight(proto.encode(proto.MSG.JOB_ABORT, "server", base.getSelfId(), { jobId = "job_0041" }))
+        local wh      = base._firstSight(proto.encode(proto.MSG.JOB_ABORT, "warehouse", base.getSelfId(), { jobId = "job_0041" }))
+        assert_eq(stale, false, "an old partner's abort is dropped")
+        assert_eq(partner, true, "its partner's is taken")
+        assert_eq(server, true, "the server's is taken")
+        assert_eq(wh, true, "the warehouse's is taken")
+    end,
+
+    -- The Head Engineer's ruling: about its CURRENT job. The pair's job id rides a partner's abort.
+    ["a JOB_ABORT about another job is not taken, from anyone"] = function(assert_eq)
+        local base = fresh()
+        local proto = require("protocol")
+        base.setPartnerId("node_55", "job_0041")
+        base.setStatus(proto.STATUS.WORKING, "job_0041")
+        local function take(from, jobId)
+            return base._firstSight(proto.encode(proto.MSG.JOB_ABORT, from, base.getSelfId(), { reason = "x", jobId = jobId }))
+        end
+        assert_eq(take("node_55", "job_0039"), false, "its partner's, about an old pair's job")
+        assert_eq(take("server", "job_0039"), false, "the server's, about another job")
+        assert_eq(take("node_55", "job_0041"), true, "its partner's, about this pair's job")
+        assert_eq(take("server", "job_0041"), true, "the server's, about this job")
+    end,
+
+    ["a support takes its delivery's abort about the pair's job"] = function(assert_eq)
+        local base = fresh()
+        local proto = require("protocol")
+        base.setPartnerId("node_34", "job_0041")            -- its delivery, and the delivery's job
+        base.setStatus(proto.STATUS.WORKING, "job_0045")    -- its own half
+        local ok = base._firstSight(proto.encode(proto.MSG.JOB_ABORT, "node_34", base.getSelfId(), { reason = "x", jobId = "job_0041" }))
+        assert_eq(ok, true, "taken")
+    end,
+
+    ["a failing turtle's abort to its partner carries the pair's job id"] = function(assert_eq)
+        local base, sent = fresh()
+        local proto = require("protocol")
+        base.setPartnerId("node_34", "job_0039")
+        base.setStatus(proto.STATUS.WORKING, "job_0042")
+        pcall(base.sendFailed, "no_hole_ready_from_delivery", true)
+        local carried = false
+        for _, b in ipairs(sent) do
+            if b:find("JOB_ABORT", 1, true) and b:find("job_0039", 1, true) then carried = true end
+        end
+        assert_eq(carried, true, "JOB_ABORT with jobId job_0039")
+    end,
+
+    -- Sim w3_side_atc on 8cc17b2 (2026-11-24): in the 300 s radio blackout node_35 waited at a chunk's edge for its
+    -- support node_54 and, 5 s before the radio came back, took it for gone and went home -- saying nothing to it.
+    -- node_54, alive at the dispatch hole's foot, waited 315 s for a partner that had stopped talking to it, standing
+    -- in node_35's way home (held 313 s). Taking its support for gone, a delivery calls it home, again and again.
+    ["a delivery that takes its silent support for gone calls it home, repeatedly"] = function(assert_eq)
+        local base, sent = fresh()
+        local proto = require("protocol")
+        base.setPartnerId("node_54", "job_0049")
+        base.setPosForTest({ x = 128, y = 60, z = -2813 })
+        local savedEpoch, savedReceive = os.epoch, base.receive
+        local clock = 7000000
+        os.epoch = function() return clock end
+        base.receive = function() clock = clock + 1000; return nil end
+        local ok, r = pcall(base.awaitSupportInChunk, "stepping into chunk 7,-176")
+        local gone = #sent
+        for i = 1, 3 do clock = clock + 10000; base.atc.keepPair(clock) end
+        os.epoch, base.receive = savedEpoch, savedReceive
+        local calls = 0
+        for i, b in ipairs(sent) do
+            if i > 0 and b:find("RETURN_TO_DOCK", 1, true) and b:find("node_54", 1, true) then calls = calls + 1 end
+        end
+        assert_eq(ok, true, tostring(r))
+        assert_eq(r, false, "it went on without its support")
+        assert_eq(calls >= 3, true, "and called it home, and again (" .. calls .. " RETURN_TO_DOCK)")
+    end,
+
+    ["a parked turtle told UNPARK moves again"] = function(assert_eq)
+        local base = fresh()
+        local proto = require("protocol")
+        base._firstSight(proto.encode(proto.MSG.PARK, "server", base.getSelfId(), { reason = "duplicate_id: x" }))
+        base._firstSight(proto.encode(proto.MSG.UNPARK, "server", base.getSelfId(), {}))
+        local naps, savedSleep = 0, sleep
+        sleep = function() naps = naps + 1; if naps > 20 then error("still parked", 0) end end
+        local ok, err = pcall(base.move.forward)
+        sleep = savedSleep
+        assert_eq(ok, true, "it moves (" .. tostring(err) .. ")")
+    end,
+
+    -- T2 shakeout-payload-j (f32b0dd, 2026-11-24): 239 "Server unreachable -- pausing" in the climb shaft (143,68-210,
+    -- -2813) by 34 miners; 11 ended stacked at 143,98-108, each blocked by the one above, 53 give-ups. Inside a
+    -- single-wide shared column a turtle never pauses for the server: it finishes the traversal (Head Engineer, from
+    -- the user's rule -- logic, not a timer).
+    ["a turtle in the dispatch hole's column does not pause for the server"] = function(assert_eq)
+        local base = fresh()
+        base.setPosForTest({ x = 143, y = 105, z = -2813 })
+        base.setServerDownForTest(true)
+        local naps, savedSleep = 0, sleep
+        sleep = function() naps = naps + 1; if naps > 10 then error("paused for the server", 0) end end
+        local ok, err = pcall(base.move.up)
+        sleep = savedSleep
+        assert_eq(ok, true, "it moved (" .. tostring(err) .. ")")
+        assert_eq(naps < 3, true, "without pausing (" .. naps .. " naps)")
+    end,
+
+    ["a turtle in the arrivals hole's column does not pause for the server"] = function(assert_eq)
+        local base = fresh()
+        base.setPosForTest({ x = 228, y = 120, z = -2782 })
+        base.setServerDownForTest(true)
+        local naps, savedSleep = 0, sleep
+        sleep = function() naps = naps + 1; if naps > 10 then error("paused for the server", 0) end end
+        local ok, err = pcall(base.move.down)
+        sleep = savedSleep
+        assert_eq(ok, true, "it moved (" .. tostring(err) .. ")")
+    end,
+
+    ["out of the columns, a turtle still pauses for the server"] = function(assert_eq)
+        local base = fresh()
+        base.setPosForTest({ x = 144, y = 105, z = -2813 })
+        base.setServerDownForTest(true)
+        local naps, savedSleep = 0, sleep
+        sleep = function() naps = naps + 1; if naps > 10 then error("paused for the server", 0) end end
+        local ok, err = pcall(base.move.up)
+        sleep = savedSleep
+        assert_eq(ok, false, "it holds")
+        assert_eq(tostring(err), "paused for the server", "for the server (" .. tostring(err) .. ")")
+    end,
+
+    -- T2 w3-duplicate-id-a (2026-11-24): a homing delivery went through the cell where the ATC computer stood, and the
+    -- ATC went silent from that moment; the dig guard refused only turtles. A turtle never digs a ComputerCraft block
+    -- (a computer, a monitor, a modem, a disk drive): the ATC, a GPS host, the server (Head Engineer ruling).
+    ["a turtle never digs a computer in its way"] = function(assert_eq)
+        local c = stub.install({ pos = { x = 0, y = 70, z = 0, facing = 0 },
+            world = { ["0,70,-1"] = "computercraft:computer_advanced" },
+            equipped = { left = "minecraft:diamond_pickaxe" } })
+        gps = { locate = function() return c.pos.x, c.pos.y, c.pos.z end }
+        package.loaded["turtle_base"] = nil
+        package.loaded["geofence"] = nil
+        local base = require("turtle_base")
+        base.setCanDig(true)
+        local savedSleep = sleep
+        sleep = function() end
+        local ok, moved, why = pcall(base.move.forward)
+        sleep = savedSleep
+        assert_eq(ok, true, tostring(moved))
+        assert_eq(moved, false, "it did not go through")
+        assert_eq(tostring(why):find("would_dig_computer", 1, true) ~= nil, true, "and says why (" .. tostring(why) .. ")")
+        assert_eq(c.world["0,70,-1"], "computercraft:computer_advanced", "the computer is still there")
+    end,
+
+    -- W1's point (2026-11-24): a guard is only as good as the digs that go through it. The vertical bypass's advance
+    -- called turtle.dig() itself after checking only for a turtle, so it would have dug a computer. No navigation dig in
+    -- turtle_base calls turtle.dig/digUp/digDown directly: every one goes through digGuarded (or tryMove's guarded branch).
+    ["no direct turtle.dig() call in turtle_base: every dig is guarded"] = function(assert_eq)
+        local f = io.open("turtle_base.lua", "r")
+        local src = f:read("*a"); f:close()
+        local raw = {}
+        local n = 0
+        for line in (src .. "\n"):gmatch("([^\n]*)\n") do
+            n = n + 1
+            local code = line:gsub("%-%-.*$", "")
+            if code:find("turtle%.dig%a*%s*%(") then raw[#raw + 1] = n end
+        end
+        assert_eq(#raw, 0, "direct dig calls at line(s) " .. table.concat(raw, ", "))
+    end,
+
+    ["a turtle still digs stone in its way"] = function(assert_eq)
+        local c = stub.install({ pos = { x = 0, y = 70, z = 0, facing = 0 },
+            world = { ["0,70,-1"] = "minecraft:stone" },
+            equipped = { left = "minecraft:diamond_pickaxe" } })
+        gps = { locate = function() return c.pos.x, c.pos.y, c.pos.z end }
+        package.loaded["turtle_base"] = nil
+        package.loaded["geofence"] = nil
+        local base = require("turtle_base")
+        base.setCanDig(true)
+        local savedSleep = sleep
+        sleep = function() end
+        local ok, moved = pcall(base.move.forward)
+        sleep = savedSleep
+        assert_eq(ok and moved, true, "it dug through and moved (" .. tostring(moved) .. ")")
+    end,
+
+    -- w3-duplicate-id-c: the copy waited in boot recovery (tryMove's blocked wait, no control loop) and a PARK that
+    -- came during a sleep was gone: sleep() drops every other event. A wait before the control loop naps HEEDING PARK
+    -- and UNPARK, and gives every other event back for whatever reads next (Head Engineer).
+    ["a nap before the control loop takes a PARK that comes during it, and gives every event back"] = function(assert_eq)
+        local base = fresh()
+        local proto = require("protocol")
+        base.setRunningForTest(false)
+        base.setIdForTest("node_9")
+        local park = proto.encode(proto.MSG.PARK, "server", base.getSelfId(), { reason = "duplicate_id: x" })
+        local other = proto.encode(proto.MSG.HOLE_READY, "node_5", base.getSelfId(), {})
+        local evs = { { "modem_message", "left", 1100, 1, other, 3 }, { "modem_message", "left", 1100, 1, park, 3 }, { "timer", 77 } }
+        local savedPull, savedStart, savedQueue = os.pullEvent, os.startTimer, os.queueEvent
+        local queued = {}
+        os.startTimer = function() return 77 end
+        os.pullEvent = function() return table.unpack(table.remove(evs, 1)) end
+        os.queueEvent = function(...) queued[#queued + 1] = { ... } end
+        base._napHeeding(2, true)
+        os.pullEvent, os.startTimer, os.queueEvent = savedPull, savedStart, savedQueue
+        assert_eq(base.isParkedForTest(), true, "parked")
+        assert_eq(#queued, 2, "both messages given back (" .. #queued .. ")")
+        assert_eq(queued[1][1] == "modem_message" and queued[1][5] == other, true, "in their order")
+    end,
+
+    ["a parked turtle napping before the control loop hears UNPARK"] = function(assert_eq)
+        local base = fresh()
+        local proto = require("protocol")
+        base.setRunningForTest(false)
+        base.setIdForTest("node_9")
+        base._firstSight(proto.encode(proto.MSG.PARK, "server", base.getSelfId(), { reason = "duplicate_id: x" }))
+        local unpark = proto.encode(proto.MSG.UNPARK, "server", base.getSelfId(), {})
+        local evs = { { "modem_message", "left", 1100, 1, unpark, 3 }, { "timer", 77 } }
+        local savedPull, savedStart, savedQueue = os.pullEvent, os.startTimer, os.queueEvent
+        os.startTimer = function() return 77 end
+        os.pullEvent = function() return table.unpack(table.remove(evs, 1)) end
+        os.queueEvent = function() end
+        base._napHeeding(2, true)
+        os.pullEvent, os.startTimer, os.queueEvent = savedPull, savedStart, savedQueue
+        assert_eq(base.isParkedForTest(), false, "moving again")
+    end,
+
+    ["a turtle not told PARK moves"] = function(assert_eq)
+        local base = fresh()
+        local proto = require("protocol")
+        base._firstSight(proto.encode(proto.MSG.PARK, "node_fake", base.getSelfId(), { reason = "x" }))
+        local naps, savedSleep = 0, sleep
+        sleep = function() naps = naps + 1; if naps > 20 then error("still parked", 0) end end
+        local ok, err = pcall(base.move.forward)
+        sleep = savedSleep
+        assert_eq(ok, true, "a PARK from anyone but the server is ignored (" .. tostring(err) .. ")")
+    end,
+
+    ["a refusal from the ATC at boot that clears in seconds raises nothing"] = function(assert_eq)
+        local count = refusedAtBoot(2)
+        assert_eq(count("stuck_no_fix"), 0, "no stuck_no_fix")
+        assert_eq(count("atc_wait"), 0, "and no atc_wait")
+    end,
+
+    ["a refusal from the ATC still standing a minute on says atc_wait, never stuck_no_fix"] = function(assert_eq)
+        local count = refusedAtBoot(14)
+        assert_eq(count("stuck_no_fix"), 0, "no stuck_no_fix: hands do not help a turtle the ATC holds")
+        assert_eq(count("atc_wait: facing unknown at 197,67,-2797 (waiting for the ATC to grant the cells around it: busy at S1)") >= 1,
+            true, "atc_wait, with where and the ATC's why (" .. count("atc_wait") .. ")")
+        assert_eq(count("measured:"), 1, "and that it measured, once it could")
+    end,
+
     -- 15 docked turtles in the 150-turtle boot rush (sim, 2026-11-03) were marked STUCK while they waited, and
     -- stayed ERROR -- which the server never dispatches -- after they were moving again.
     ["a turtle that reported STUCK goes back to its status once it moves again"] = function(assert_eq)
@@ -231,6 +644,55 @@ return {
         assert_eq(tostring(why):find("handed", 1, true) ~= nil, true, "and says why: " .. tostring(why))
     end,
 
+    -- T2 shakeout-payload-d, 2026-11-23: node_218, on its dock at 159,67,-2806 after the world restart, was let out
+    -- (S1 J1 W1 DH), found a turtle in front of it, said STUCK and gave way -- and kept S1, the section beside its dock,
+    -- 45 min to the end: nothing gave the booking back, it never stepped into the base to step out of it, and its
+    -- keep-alives held it. A step from outside the base that ends in giving way gives back what it was let into.
+    ["a turtle on its dock that gives way before its first step gives its booking back, and says it is out"] = function(assert_eq)
+        local c = stub.install({ pos = { x = 159, y = 67, z = -2806, facing = 0 },
+            world = { ["159,67,-2807"] = "computercraft:turtle_normal" } })     -- S1, a turtle in front of the dock
+        gps = { locate = function() return c.pos.x, c.pos.y, c.pos.z end }
+        package.loaded["turtle_base"] = nil
+        package.loaded["geofence"] = nil
+        local base = require("turtle_base")
+        local sent = {}
+        peripheral.find = function()
+            return { transmit = function(ch, rr, body) sent[#sent + 1] = tostring(body) end,
+                     open = function() end, isOpen = function() return true end, close = function() end }
+        end
+        base.recoverModem()
+        local proto = require("protocol")
+        local savedSleep = sleep
+        local tries = 0
+        sleep = function() tries = tries + 1; if tries > 200 then error("never gave way", 0) end end
+        base.gpsSync()                                             -- a measured position
+        base.setPosForTest({ x = 159, y = 67, z = -2806 })
+        base.setStatus(proto.STATUS.TRAVELLING, "job_0359")
+        base.atc.ENABLED = true
+        local savedAsk = base.atc.ask
+        base.atc.ask = function() return { ok = true } end                    -- let into S1
+        base.atc.route = { "S1", "J1", "W1", "DH" }
+        base.atc.stallAt = os.clock() - base.atc.STUCK_S - 1
+        local ok, moved = pcall(base.move.forward)
+        sleep = savedSleep
+        base.atc.ask = savedAsk
+        local function count(what)
+            local n = 0
+            for _, b in ipairs(sent) do if b:find(what, 1, true) then n = n + 1 end end
+            return n
+        end
+        local cancels = count("ATC_CANCEL")
+        local route = base.atc.route
+        local outs0 = count("ATC_REPORT")
+        base.atc.aliveAt = nil
+        base.atc.keepInBase()
+        local outs = count("ATC_REPORT") - outs0
+        assert_eq(ok and moved == false, true, "it gave way and did not move (" .. tostring(moved) .. ")")
+        assert_eq(cancels >= 1, true, "it gives its booking back (" .. cancels .. " ATC_CANCEL)")
+        assert_eq(route, nil, "and holds no route")
+        assert_eq(outs, 1, "and says it is out, in case the cancel is lost")
+    end,
+
     -- 2026-11-17 (sim w3_side_atc): node_56 dropped out of its pair in a blackout; the server called the pair off and
     -- told node_36 ONCE, and the blackout lost it. node_36 waited 39 min on its dock to be let out with a support that
     -- had a new job, then went to the hole alone and waited 600 s for it ("never staged"). Waiting to be let out with
@@ -388,5 +850,30 @@ return {
         atc.keepInBase()
         assert_eq(first, 1, "out of the base: it says so")
         assert_eq(outs(), 1, "asking for a new route ends it")
+    end,
+
+    -- 2026-11-18 (T2 shakeout-payload-c): node_453's release of the sections it claimed to measure its facing was one
+    -- ATC_LEAVE, lost; the claim stood for good. Having let them go, a turtle says it is out, as after stepping out of
+    -- the base -- but not while it still holds them to measure.
+    ["after releasing what it claimed to measure its facing, a turtle says it is out; not while it holds them"] = function(assert_eq)
+        local base, sent = fresh()
+        local atc = base.atc
+        atc.ENABLED = true
+        base.gpsSync()
+        base.setPosForTest({ x = 153, y = 67, z = -2797 })        -- on a dock: in no section
+        local function outs()
+            local n = 0
+            for _, b in ipairs(sent) do if b:find("ATC_REPORT", 1, true) and b:find("out", 1, true) then n = n + 1 end end
+            return n
+        end
+        atc.route, atc.aliveAt, atc.owesUntil = nil, nil, nil
+        atc.claiming = true
+        atc.keepInBase()
+        local holding = outs()
+        atc.releaseAround({ "N1" })
+        atc.aliveAt = nil
+        atc.keepInBase()
+        assert_eq(holding, 0, "while it holds what it claimed: no 'out'")
+        assert_eq(outs(), 1, "released: it says it is out")
     end,
 }

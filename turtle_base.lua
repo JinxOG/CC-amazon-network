@@ -134,7 +134,10 @@ function base.loadSavedDock()
 end
 function base.getPartnerId()     return _self.partnerId  end
 -- pairMate (R4): the job's partner, kept while partnerId is cleared for the ascent.
-function base.setPartnerId(id)   _self.partnerId = id; _self.partnerSlot = nil; _self.partnerLeft = false
+-- pairJob: the pair's job id -- the delivery's own job -- that a partner's JOB_ABORT carries (firstSight).
+-- Kept when the partner is cleared and restored around a failure (delivery_turtle).
+function base.setPartnerId(id, pairJob)   _self.partnerId = id; _self.partnerSlot = nil; _self.partnerLeft = false
+    if pairJob then _self.pairJobId = pairJob end
                                  _self.partnerHome = false; _self.partnerHeardAt = os.epoch("utc"); _self.pairCancelled = false
                                  if id ~= nil then _self.pairMate = id end end
 -- R4: when its partner was last heard, and whether it said "come home" (firstSight).
@@ -413,7 +416,13 @@ local TRANSIENT_TYPES = {
     [proto.MSG.LOADER_BEACON]   = true,
     -- Noted on sight (base.reportFailed's repeat stops); nothing waits for it.
     [proto.MSG.JOB_FAILED_ACK]  = true,
+    [proto.MSG.JOB_COMPLETE_ACK] = true,
     [proto.MSG.POSITION_UPDATE] = true,
+    -- The chunk gate's question and answer (base.awaitSupportInChunk): asked again until
+    -- answered, so a late copy is worth nothing -- a support acting on a stale one would
+    -- walk back to where its delivery used to be.
+    [proto.MSG.SUPPORT_WHERE]   = true,
+    [proto.MSG.SUPPORT_HERE]    = true,
     -- An ATC answer is for the step waiting on it right now; a late one is noise.
     [proto.MSG.ATC_REPLY]       = true,
     -- A delivery's "I am here" (R4): read live by its following support; never
@@ -542,6 +551,26 @@ function base.drainCtrl() return inboxDrain(_ctrlInbox) end
 local RECENT_MAX = 16
 local _recentKeys, _recentSet = {}, {}
 local function firstSight(msg)
+    -- AN OLD PARTNER'S ABORT IS NOT TAKEN (sim w3_side_atc on 4d2617c, 2026-11-24). node_56's support
+    -- job was cancelled in a radio blackout it never heard; carrying on, it timed out and sent its old
+    -- partner node_34 a JOB_ABORT. node_34, on another job with another support, took it and ended that
+    -- job at its destination. From a turtle, a JOB_ABORT is its current partner's to send.
+    -- About its CURRENT job only (Head Engineer, 2026-11-24): an abort that names a job must name this
+    -- one or its pair's; one from a turtle that names none must be its current partner's.
+    if msg.type == proto.MSG.JOB_ABORT then
+        local about = type(msg.payload) == "table" and msg.payload.jobId or nil
+        local fromTurtle = type(msg.from) == "string" and msg.from:find("^node_") ~= nil
+        local why
+        if about ~= nil and about ~= _self.jobId and about ~= _self.pairJobId then
+            why = string.format("about %s, not my job (%s)", tostring(about), tostring(_self.jobId))
+        elseif fromTurtle and _self.partnerId and msg.from ~= _self.partnerId then
+            why = string.format("not my partner (%s)", tostring(_self.partnerId))
+        end
+        if why then
+            logWarn(string.format("JOB_ABORT from %s %s -- not taken", tostring(msg.from), why))
+            return false
+        end
+    end
     -- What a support's delivery says about itself is noted HERE, the one place
     -- both loops pass every message through: its holding slot (ASCENDING /
     -- RETURN_TO_DOCK) and that it went down without the support (PARTNER_LEFT).
@@ -555,6 +584,15 @@ local function firstSight(msg)
         -- missed its delivery's PAIR_ALIVE (live-only) and its RETURN_TO_DOCK (sent
         -- once) while the delivery went home without it (sim w3_pair_server_crash).
         _self.partnerHeardAt = os.epoch("utc")
+        -- ITS DELIVERY ASKS WHERE IT IS (base.awaitSupportInChunk): answered on sight,
+        -- whatever it is doing. Answered only by the follow loop, a support still
+        -- coming down the dispatch shaft never answered, and its delivery, standing at
+        -- the shaft's foot -- the cell the support had to come down into -- waited for
+        -- it for good (sim w3_pair_chunk_lag). The follow loop also walks up behind.
+        if msg.type == proto.MSG.SUPPORT_WHERE and _self.role == proto.ROLE.SUPPORT then
+            pcall(base.signalPartnerDirect, proto.MSG.SUPPORT_HERE, msg.from,
+                { x = _self.pos.x, y = _self.pos.y, z = _self.pos.z })
+        end
         if msg.type == proto.MSG.RETURN_TO_DOCK then
             _self.partnerHome = true
             -- R3: tell it this one heard, so it stops repeating it.
@@ -595,6 +633,22 @@ local function firstSight(msg)
        and _self.failsOut then
         _self.failsOut[msg.payload.failId] = nil
     end
+    -- ANOTHER TURTLE SHARES MY ID (the server's PARK, duplicate_id): stay where I am until a
+    -- person has removed one of us (tryMove waits); both copies hear it on the shared channel.
+    if msg.type == proto.MSG.PARK and msg.from == "server" and not _self.parked then
+        _self.parked = true
+        logWarn("PARKED: " .. tostring(type(msg.payload) == "table" and msg.payload.reason or "the server says another turtle shares my id")
+            .. " -- staying where I am")
+    end
+    if msg.type == proto.MSG.UNPARK and msg.from == "server" and _self.parked then
+        _self.parked = false
+        logInfo("UNPARKED: my duplicate is seen to -- moving again")
+    end
+    -- A JOB_COMPLETE the server has: stop repeating it (base.sendComplete).
+    if msg.type == proto.MSG.JOB_COMPLETE_ACK and type(msg.payload) == "table" and msg.payload.jobId
+       and _self.completesOut then
+        _self.completesOut[msg.payload.jobId] = nil
+    end
     -- R2: a pair called off by the server, noted whichever loop reads it, so a
     -- delivery waiting on its dock to be let out stops waiting.
     if msg.type == proto.MSG.PAIR_CANCEL and type(msg.payload) == "table" and msg.payload.jobId ~= nil
@@ -615,6 +669,41 @@ local function firstSight(msg)
     return true
 end
 base._firstSight   = firstSight
+
+-- A WAIT BEFORE THE CONTROL LOOP HEEDS PARK (w3-duplicate-id-c, 2026-11-25; Head Engineer). A copy
+-- waiting in boot recovery -- tryMove's blocked wait, no control loop -- never took the server's PARK:
+-- sleep() throws away every other event, a modem_message included. Before base.run this naps
+-- listening: a PARK or UNPARK from the server for this turtle is taken, and every other event is
+-- given back, in order, for whatever reads next. Once the control loop runs it is plain sleep: that
+-- loop reads every message, and giving events back to two coroutines would double them.
+local function napHeeding(secs, listen)
+    if _self.running or (_G.__CC_STUB and not listen) then sleep(secs); return end
+    local timer = os.startTimer(secs)
+    local kept = {}
+    while true do
+        local ev = table.pack(os.pullEvent())
+        if ev[1] == "timer" and ev[2] == timer then break end
+        if ev[1] == "modem_message" then
+            local parsed = type(ev[5]) == "table" and ev[5] or textutils.unserialise(tostring(ev[5]))
+            local valid, msg = false, nil
+            if parsed then valid, msg = proto.decode(parsed) end
+            if valid and msg.from == "server" and msg.to == _self.id then
+                if msg.type == proto.MSG.PARK and not _self.parked then
+                    _self.parked = true
+                    logWarn("PARKED: " .. tostring(type(msg.payload) == "table" and msg.payload.reason or "another turtle shares my id")
+                        .. " -- staying where I am")
+                elseif msg.type == proto.MSG.UNPARK and _self.parked then
+                    _self.parked = false
+                    logInfo("UNPARKED: my duplicate is seen to -- moving again")
+                end
+            end
+        end
+        kept[#kept + 1] = ev
+    end
+    for _, ev in ipairs(kept) do os.queueEvent(table.unpack(ev, 1, ev.n)) end
+end
+base._napHeeding = napHeeding
+function base.isParkedForTest() return _self.parked == true end
 base._recentCount  = function() return #_recentKeys end
 base._RECENT_MAX   = RECENT_MAX
 
@@ -957,6 +1046,10 @@ end
 -- The only raw move. Intent first, so a crash mid-move leaves it on disk; a
 -- move that fails settles at once. A successful one is settled by applyMove.
 local function jMove(dir)
+    -- (D): inside the zone near the base, a turtle holding a path never steps into a
+    -- cell it has not booked (base.atc.pathAllow asks the ATC for a detour cell first).
+    local a = base.atc
+    if a and a.path and a.pathAllow and not a.pathAllow(dir) then return false, "detour refused by the ATC" end
     writeJournal(dir)
     local ok, err = turtle[dir]()
     if not ok then writeJournal(nil) end
@@ -1048,7 +1141,26 @@ end
 local function gpsSync()
     local x, y, z = gps.locate(CFG.GPS_TIMEOUT)
     if x then
-        _self.pos = { x=math.floor(x), y=math.floor(y), z=math.floor(z) }
+        x, y, z = math.floor(x), math.floor(y), math.floor(z)
+        -- A FIX FAR FROM WHERE IT STANDS WAITS FOR A SECOND (T2 shakeout-payload-h; Head
+        -- Engineer ruling 2026-11-24). node_235, standing still, took a belief 71 blocks off
+        -- in one resync -- 23 of them in y -- and drove on it into the holding line's
+        -- approach: 10 give-ups behind it. More than a block from a measured belief, the fix
+        -- is taken only once a second agrees with it; both are logged. (gps.locate does not
+        -- say how many hosts answered.)
+        local p = _self.pos
+        if _self.posFixed and p and math.abs(x - p.x) + math.abs(y - p.y) + math.abs(z - p.z) > 1 then
+            local x2, y2, z2 = gps.locate(CFG.GPS_TIMEOUT)
+            if x2 then x2, y2, z2 = math.floor(x2), math.floor(y2), math.floor(z2) end
+            if not x2 or math.abs(x2 - x) + math.abs(y2 - y) + math.abs(z2 - z) > 1 then
+                logWarn(string.format("GPS jump not taken: believed %d,%d,%d, a fix said %d,%d,%d, a second said %s",
+                    p.x, p.y, p.z, x, y, z, x2 and string.format("%d,%d,%d", x2, y2, z2) or "nothing"))
+                return false
+            end
+            logWarn(string.format("GPS jump taken: believed %d,%d,%d, two fixes said %d,%d,%d and %d,%d,%d",
+                p.x, p.y, p.z, x, y, z, x2, y2, z2))
+        end
+        _self.pos = { x=x, y=y, z=z }
         _self.posFixed = true
         return true
     else
@@ -1092,8 +1204,10 @@ local function detectFacing()
     -- In the base the measuring step is a step into a section like any other,
     -- and which one is not known (that is what is being measured): every
     -- neighbouring section is asked for first, and given back afterwards.
+    _self.facingWhy = nil
     local claimed = base.atc.claimAround and base.atc.claimAround(x1, y1, z1)
     if claimed == false then
+        _self.facingWhy = "atc"           -- held by the ATC, not boxed in (base.waitForPositionFix)
         -- From a dock this is waiting in a safe place, as for a booking: not a
         -- stall. Only a turtle refused while standing IN a section counts.
         if base.atc.here() then base.atc.stalled("cannot measure facing: the ATC has not let it step") end
@@ -1176,6 +1290,7 @@ local function initPosition()
         logInfo(string.format("GPS fix: %d,%d,%d", _self.pos.x, _self.pos.y, _self.pos.z))
         detectFacing()
         checkJournal(claim, why)
+        base.restoreTrail()      -- defined with the trail, below
     else
         logWarn("No GPS fix. Tracking from (0,0,0). Facing assumed north.")
     end
@@ -1193,6 +1308,9 @@ end
 function base.detectFacingForTest() return detectFacing() end
 function base.setFacingUnknownForTest() _self.facingKnown = false end   -- test seam
 function base.setPosForTest(p) _self.pos = { x = p.x, y = p.y, z = p.z } end     -- test seam
+function base.setRunningForTest(v) _self.running = v and true or nil end                  -- test seam
+function base.setIdForTest(id) _self.id = id end                                   -- test seam
+function base.setServerDownForTest(v) _self.serverDown = v and true or false end    -- test seam
 function base.initPositionForTest() return initPosition() end
 
 -- Position AND facing: either one wrong sends every move astray (2026-10-05,
@@ -1220,7 +1338,20 @@ function base.waitForPositionFix(why, positionOnly)
         -- them as offline and only a screenshot showed why. Once a minute (the
         -- first try, then every sixth) it reports where it is and ships its log
         -- lines; the server raises NEEDS HANDS on the report.
-        if tries % 6 == 1 then
+        -- HELD BY THE ATC IS NOT STUCK (T2 shakeout-payload-g, 01:44: 9 docked turtles
+        -- raised NEEDS HANDS on the first refusal after a restart, granted 3-4 s later;
+        -- Head Engineer, 2026-11-24). A player's hands do not help a turtle the ATC holds.
+        -- A refusal still standing a minute on says so with its own code, atc_wait.
+        if tries % 6 == 1 and _self.posFixed and _self.facingWhy == "atc" then
+            if tries > 1 then
+                local line = string.format("atc_wait: facing unknown at %d,%d,%d (waiting for the ATC to grant the cells around it: %s)",
+                    _self.pos.x, _self.pos.y, _self.pos.z, tostring(base.atc.lastRefusal))
+                logWarn(line)
+                pcall(base.sendProgress, line)
+                pcall(flushLogQueue)
+                _self.saidAtcWait = true
+            end
+        elseif tries % 6 == 1 then
             local where = _self.posFixed
                 and string.format("facing unknown at %d,%d,%d", _self.pos.x, _self.pos.y, _self.pos.z)
                 or "no GPS fix, position unknown"
@@ -1231,7 +1362,7 @@ function base.waitForPositionFix(why, positionOnly)
         -- Standing in the base, it tells the ATC so (atc.keepAlive): silent 180 s
         -- it is taken for dead and its section given away under it.
         if base.atc then pcall(base.atc.keepAlive) end
-        sleep(10)
+        napHeeding(10)
     end
     logInfo(string.format("Position and facing measured after %d retries: %d,%d,%d -- %s can go ahead",
         tries, _self.pos.x, _self.pos.y, _self.pos.z, tostring(why)))
@@ -1240,7 +1371,7 @@ function base.waitForPositionFix(why, positionOnly)
     -- said that: node_227 kept NEEDS HANDS 75 minutes (T2 shakeout-side-a).
     -- saidStuckNoFix stays set: a turtle that is on its dock still says "docked",
     -- which also ends the server's recovery hold.
-    if tries > 0 and _self.saidStuckNoFix then
+    if tries > 0 and (_self.saidStuckNoFix or _self.saidAtcWait) then
         pcall(base.sendProgress, string.format("measured: %d,%d,%d -- %s",
             _self.pos.x, _self.pos.y, _self.pos.z, tostring(why)))
     end
@@ -1269,6 +1400,7 @@ function trail.note(prev)
     if p.y == CFG.FLOOR_Y and base.isInsideBuilding(p) then
         trail.cells = { { x = p.x, y = p.y, z = p.z } }
         trail.at = { [trailKey(p)] = 1 }
+        trail.forget()
         return
     end
     local k = trailKey(p)
@@ -1278,12 +1410,109 @@ function trail.note(prev)
             trail.at[trailKey(trail.cells[j])] = nil
             trail.cells[j] = nil
         end
+        trail.save()
         return
     end
     if #trail.cells >= trail.MAX then return end
     trail.cells[#trail.cells + 1] = { x = p.x, y = p.y, z = p.z }
     trail.at[k] = #trail.cells
+    -- Written at a corner only: a straight step goes the way the last one went,
+    -- and trail.restore walks that line on to where the turtle stands.
+    local n, c = #trail.cells, trail.cells
+    if n == 2 or (n > 2 and (c[n].x - c[n-1].x ~= c[n-1].x - c[n-2].x or c[n].y - c[n-1].y ~= c[n-1].y - c[n-2].y
+            or c[n].z - c[n-1].z ~= c[n-1].z - c[n-2].z)) then
+        trail.save()
+    end
 end
+
+-- KEPT ON DISK BY A TURTLE THAT CANNOT DIG (T2 shakeout-payload-e, 2026-11-23).
+-- node_239 and node_235, rebooted out in the tunnel by the restart burst, were
+-- given holding slots behind rock, logged "no way back is known (trail empty)"
+-- and stood in the lane to the end of the run; 10 supports following their
+-- deliveries out bumped into them for 120 s and gave up. Its corners only --
+-- the cells between are a straight line -- so a support's way out is a few
+-- hundred bytes, written a few times a trip. A turtle that can dig needs none.
+trail.FILE, trail.MAX_CORNERS = "trail.dat", 2000
+function trail.forget()
+    if not trail.onDisk then return end
+    trail.onDisk = false
+    pcall(fs.delete, trail.FILE)
+end
+function trail.save()
+    if _self.canDig then return end
+    local cells, out = trail.cells, {}
+    for i, c in ipairs(cells) do
+        local a, b = cells[i - 1], cells[i + 1]
+        if not a or not b or c.x - a.x ~= b.x - c.x or c.y - a.y ~= b.y - c.y or c.z - a.z ~= b.z - c.z then
+            out[#out + 1] = c.x .. "," .. c.y .. "," .. c.z
+        end
+    end
+    if #out > trail.MAX_CORNERS then trail.onDisk = true; trail.forget(); return end
+    local ok = pcall(function()
+        local tmp = trail.FILE .. ".tmp"
+        local h = fs.open(tmp, "w")
+        h.write(table.concat(out, ";"))
+        h.close()
+        if fs.exists(trail.FILE) then fs.delete(trail.FILE) end
+        fs.move(tmp, trail.FILE)
+    end)
+    trail.onDisk = ok or trail.onDisk
+end
+-- At boot, once GPS has put it somewhere: the way it came, if what is on disk
+-- leads to where it stands -- along its last line (the steps no corner wrote),
+-- or one step off it (a corner the power cut before it wrote). Anything else
+-- (carried off by hand, a broken file) is no way back at all.
+function trail.restore()
+    if not fs.exists(trail.FILE) then return end
+    trail.onDisk = true
+    local p = _self.pos
+    local cells = {}
+    local ok = pcall(function()
+        local h = fs.open(trail.FILE, "r")
+        local s = h.readAll()
+        h.close()
+        for x, y, z in s:gmatch("(-?%d+),(-?%d+),(-?%d+)") do
+            local c = { x = tonumber(x), y = tonumber(y), z = tonumber(z) }
+            local a = cells[#cells]
+            if a then
+                local d = math.abs(c.x - a.x) + math.abs(c.y - a.y) + math.abs(c.z - a.z)
+                local sx, sy, sz = math.floor((c.x - a.x) / d), math.floor((c.y - a.y) / d), math.floor((c.z - a.z) / d)
+                if math.abs(sx) + math.abs(sy) + math.abs(sz) ~= 1 then error("not a straight line", 0) end
+                for k = 1, d do cells[#cells + 1] = { x = a.x + sx * k, y = a.y + sy * k, z = a.z + sz * k } end
+            else
+                cells[1] = c
+            end
+        end
+    end)
+    local n = #cells
+    if not ok or n == 0 or (p.y == CFG.FLOOR_Y and base.isInsideBuilding(p)) then trail.forget(); return end
+    local at
+    for i = n, 1, -1 do
+        if cells[i].x == p.x and cells[i].y == p.y and cells[i].z == p.z then at = i; break end
+    end
+    if at then
+        for j = n, at + 1, -1 do cells[j] = nil end
+    else
+        local l, m = cells[n], cells[n - 1]
+        local dx, dy, dz = p.x - l.x, p.y - l.y, p.z - l.z
+        local d = math.abs(dx) + math.abs(dy) + math.abs(dz)
+        local onLine = m and d > 0 and dx == (l.x - m.x) * d and dy == (l.y - m.y) * d and dz == (l.z - m.z) * d
+        if onLine then
+            for k = 1, d do cells[#cells + 1] = { x = l.x + (l.x - m.x) * k, y = l.y + (l.y - m.y) * k, z = l.z + (l.z - m.z) * k } end
+        elseif d == 1 then
+            cells[#cells + 1] = { x = p.x, y = p.y, z = p.z }
+        else
+            logWarn(string.format("The way I came, kept from before the reboot, does not lead to %d,%d,%d -- not trusted",
+                p.x, p.y, p.z))
+            trail.forget()
+            return
+        end
+    end
+    trail.cells, trail.at = cells, {}
+    for i, c in ipairs(cells) do trail.at[trailKey(c)] = i end
+    logInfo(string.format("The way I came: %d cell(s), kept from before the reboot", #cells))
+end
+base.restoreTrail = trail.restore
 function base.trailForTest() return trail.cells end
 
 -- R3, THE RETURN AS A PAIR (docs/superpowers/specs/2026-11-17-delivery-pair-and-
@@ -1303,7 +1532,7 @@ function base.trailTail(n)
     end
     return out
 end
-function base.walkPartnerTrail()
+function base.walkPartnerTrail(quiet)
     local t = _self.partnerTrail
     _self.partnerTrail = nil
     if type(t) ~= "table" or #t < 2 then return 0 end
@@ -1328,11 +1557,68 @@ function base.walkPartnerTrail()
         if not base.move.to(c.x, c.y, c.z) then break end
         walked = walked + 1
     end
-    if walked > 0 then
+    if walked > 0 and not quiet then
         logInfo(string.format("Walked %d cell(s) of my delivery's path, to the cell behind it at %d,%d,%d",
             walked, _self.pos.x, _self.pos.y, _self.pos.z))
     end
     return walked
+end
+
+-- FOLLOWING, IT STEPS ONTO ITS DELIVERY'S OWN CELLS (T2 shakeout-payload-e,
+-- 2026-11-23). node_217 went up and over node_235, parked in the tunnel at
+-- 196,60,-2794; its support node_237 missed the steps between -- it was still
+-- moving when they came -- and planned a straight line to where its delivery
+-- had got to, into node_235: 120 s blocked, and it gave up. Every step its
+-- delivery sends carries the last FOLLOW_TAIL_N cells it stood in; the support
+-- walks them to the cell behind it, and only with none to walk goes straight
+-- for where its delivery was, as before.
+-- As corners (base.trailCornersTail), so a support far behind -- node_52, eight
+-- seconds behind node_33 in sim w3_pair_server_crash -- is still on them.
+base.FOLLOW_TAIL_N = 200
+function base.trailCornersTail(n)
+    local t, out = base.trailTail(n), {}
+    for i, c in ipairs(t) do
+        local a, b = t[i - 1], t[i + 1]
+        if not a or not b or c.x - a.x ~= b.x - c.x or c.y - a.y ~= b.y - c.y or c.z - a.z ~= b.z - c.z then
+            out[#out + 1] = c
+        end
+    end
+    return out
+end
+function base.followPartner(pl)
+    if type(pl) ~= "table" then return false end
+    local prev, tail, p = pl.prev, nil, _self.pos
+    -- The corners back into cells; anything that is not a straight line between them is no path.
+    if type(pl.tail) == "table" then
+        tail = {}
+        for _, c in ipairs(pl.tail) do
+            local a = tail[#tail]
+            if type(c) ~= "table" or type(c.x) ~= "number" or type(c.y) ~= "number" or type(c.z) ~= "number" then tail = nil; break end
+            if a then
+                local d = math.abs(c.x - a.x) + math.abs(c.y - a.y) + math.abs(c.z - a.z)
+                local sx, sy, sz = math.floor((c.x - a.x) / math.max(d, 1)), math.floor((c.y - a.y) / math.max(d, 1)), math.floor((c.z - a.z) / math.max(d, 1))
+                if d == 0 or math.abs(sx) + math.abs(sy) + math.abs(sz) ~= 1 or #tail + d > 4000 then tail = nil; break end
+                for k = 1, d do tail[#tail + 1] = { x = a.x + sx * k, y = a.y + sy * k, z = a.z + sz * k } end
+            else
+                tail[1] = { x = c.x, y = c.y, z = c.z }
+            end
+        end
+    end
+    -- Only cells that end where it just was: going back down a shaft it climbed, its
+    -- path cuts the loop off, and the cell "behind" it there is the one below it,
+    -- where it goes next (sim w3_job_failed_lost: the support stood in it, "a turtle
+    -- is blocking down" at 196,63,-2761).
+    local b = type(tail) == "table" and #tail >= 2 and tail[#tail - 1]
+    if b and type(prev) == "table" and (b.x ~= prev.x or b.y ~= prev.y or b.z ~= prev.z) then tail = nil end
+    if type(tail) == "table" and #tail >= 2 then
+        _self.partnerTrail = tail
+        if base.walkPartnerTrail(true) > 0 then return true end
+        if p.x == b.x and p.y == b.y and p.z == b.z then return true end
+    end
+    if type(prev) == "table" and type(prev.x) == "number" and type(prev.y) == "number" and type(prev.z) == "number" then
+        return base.move.to(prev.x, prev.y, prev.z) and true or false
+    end
+    return false
 end
 
 local function applyMove(dir)
@@ -1361,14 +1647,16 @@ local function applyMove(dir)
         gpsSync()
     end
 
-    -- Delivery and miner turtles broadcast their previous position so support can follow 1 block behind
+    trail.note({ x = prevX, y = prevY, z = prevZ })
+    if base.atc and base.atc.pathStep then base.atc.pathStep() end
+    -- Delivery and miner turtles broadcast their previous position so support can follow 1 block behind,
+    -- and the last cells they stood in (base.followPartner): a support that missed a step walks those.
     if _self.partnerId and (_self.role == proto.ROLE.DELIVERY or _self.role == proto.ROLE.MINER) and _self.modem then
         local sig = proto.encode(proto.MSG.POSITION_UPDATE, _self.id, _self.partnerId, {
-            prev = { x=prevX, y=prevY, z=prevZ },
+            prev = { x=prevX, y=prevY, z=prevZ }, tail = base.trailCornersTail(base.FOLLOW_TAIL_N),
         })
         proto.send(_self.modem, proto.CH_LOCAL, sig)
     end
-    trail.note({ x = prevX, y = prevY, z = prevZ })
     writeJournal(nil)
 end
 
@@ -1468,10 +1756,23 @@ end
 -- Refusal is reported distinctly from failure so callers can tell "I must not"
 -- from "I could not". A turtle in the way is a reason to WAIT: any column of
 -- turtles is transient by definition, because everyone in it is trying to leave.
+-- NOR A COMPUTER (T2 w3-duplicate-id-a, 2026-11-24): a homing delivery went through the cell where the ATC
+-- computer stood, and the ATC went silent from that moment. Any ComputerCraft block that is not a turtle --
+-- a computer, monitor, modem, disk drive: the ATC, a GPS host, the server -- is never dug. A miner's
+-- loader retrieval digs a turtle with turtle.dig on purpose and does not come through here.
+local function isComputerBlock(dir)
+    local fn = INSPECT[dir]
+    if not fn then return false end
+    local ok, data = fn()
+    return ok and type(data) == "table" and type(data.name) == "string"
+           and data.name:find("^computercraft:") ~= nil and not data.name:find("turtle")
+end
+
 local function digGuarded(dir)
     local fn = DIG[dir]
     if not fn then return false, "no_dig_for_dir" end
     if isTurtleBlock(dir) then return false, "would_dig_turtle" end
+    if isComputerBlock(dir) then return false, "would_dig_computer" end
     return fn()
 end
 
@@ -1598,9 +1899,9 @@ local function bypassForward()
             base.makeRoomBeforeDig()
             local dug, why = digGuarded(applyDir)
             if not dug then
-                if why == "would_dig_turtle" then
-                    logWarn("Vertical bypass: a turtle is " .. applyDir
-                        .. " — refusing to dig it, will wait instead")
+                if why == "would_dig_turtle" or why == "would_dig_computer" then
+                    logWarn("Vertical bypass: a " .. (why == "would_dig_turtle" and "turtle" or "computer") .. " is "
+                        .. applyDir .. " — refusing to dig it, will wait instead")
                 end
                 return false
             end
@@ -1618,7 +1919,8 @@ local function bypassForward()
             if not jMove("forward") then
                 if isTurtleBlock("forward") then break end  -- another turtle, stop
                 base.makeRoomBeforeDig()
-                turtle.dig()                                -- terrain — dig it
+                -- terrain -- dig it; never a computer (digGuarded refuses it: stop here too, W1's point)
+                if not digGuarded("forward") and isComputerBlock("forward") then break end
                 sleep(0.2)
                 if fenceBlocksStep("forward") then break end
                 if not jMove("forward") then break end
@@ -1701,6 +2003,21 @@ local function waitReporter(what, now)
     local started = now
     local nextAt  = started + WAIT_REPORT_AFTER
     return function(now)
+        -- BEFORE THE CONTROL LOOP RUNS, A WAIT TELLS THE SERVER (T2 shakeout-payload-i, 2026-11-24).
+        -- Three copies of node_215 waited 46 min in boot recovery's ATC booking loop and sent the
+        -- server nothing: heartbeats and the log outbox start with base.run. The server pruned
+        -- node_215 as offline and its duplicate check (seq streams) never heard the copies. A
+        -- STATUS_UPDATE, not a heartbeat: the first heartbeat releases the job re-send the server
+        -- holds for a rebooted turtle. Every 20 s of wall clock, with the log lines.
+        if not _self.running then
+            local wall = os.epoch("utc")
+            if not _self.waitToldAt or wall - _self.waitToldAt >= 20000 then
+                _self.waitToldAt = wall
+                pcall(base.sendProgress, string.format("recovery_wait: Still waiting %ds — %s",
+                    math.floor(now - started), what()))
+                pcall(flushLogQueue)
+            end
+        end
         if now < nextAt then return end
         nextAt = now + WAIT_REPORT_REPEAT
         logWarn(string.format("Still waiting %ds — %s",
@@ -1888,7 +2205,7 @@ end
 -- giveUp (optional): called before every ask; a reason string ends the wait --
 -- the booking is cancelled and book returns false, reason. A support whose
 -- delivery went down without it stops waiting (PARTNER_LEFT, base.depart).
-function atc.book(waypoints, label, giveUp)
+function atc.book(waypoints, label, giveUp, path)
     -- THE PAIR TAG IS FOR ONE ADMISSION (2026-11-17, T2 w3-pair-dropout-b). Left
     -- set, it made node_96's way home from the hole -- its support gone -- a pair's
     -- request: the ATC waited for the partner's ask, and node_96 held DH for good.
@@ -1898,7 +2215,11 @@ function atc.book(waypoints, label, giveUp)
     if not atc.ensure() then return true end
     local list = W.routeSections(base.getPos(), waypoints)
     atc.route = list
-    if #list == 0 then return true end
+    -- Its path from the first ask: a pair is let in on its partner's ask, and a report
+    -- of this one's that came before its own answer said nothing of a path -- which let
+    -- the path go (sim w3_retrace_head_on: "node_34 reports without its path", 14 s in).
+    if path then atc.takePath(path) else atc.path = nil end
+    if #list == 0 and not path then return true end
     local report, last
     local place, after = nil, nil
     while true do
@@ -1909,7 +2230,8 @@ function atc.book(waypoints, label, giveUp)
             logWarn(string.format("ATC: %s no longer wanted (%s) -- not waiting to be let in", label or "route", tostring(stop)))
             return false, stop
         end
-        local r = atc.ask(proto.MSG.ATC_REQUEST, { route = list, cur = atc.here(), group = atc.group, pair = pair })
+        local r = atc.ask(proto.MSG.ATC_REQUEST, { route = list, cur = atc.here(), group = atc.group, pair = pair, path = path, pathKind = path and path.kind,
+            pathStanding = path and path.standing or nil })
         last = r
         if r and r.ok then
             atc.progressed()
@@ -1931,7 +2253,7 @@ function atc.book(waypoints, label, giveUp)
                 last and tostring(last.why) or "no answer from the ATC", _self.pos.x, _self.pos.y, _self.pos.z)
         end, now)
         report(now)
-        sleep(r and 2 or 3)
+        napHeeding(r and 2 or 3)
     end
 end
 
@@ -1955,7 +2277,8 @@ function atc.keepAlive()
     local now = os.epoch("utc")
     if atc.aliveAt and now - atc.aliveAt < atc.KEEPALIVE_S * 1000 then return end
     atc.aliveAt = now
-    if _self.posFixed and atc.here() then atc.report() else atc.send(proto.MSG.ATC_REPORT, { route = {} }) end
+    if _self.posFixed and atc.here() then atc.report()
+    else atc.send(proto.MSG.ATC_REPORT, { route = {}, onPath = atc.path and true or nil }) end
 end
 
 -- STANDING IN THE BASE, IT SAYS SO, WHATEVER IT WAITS FOR (2026-11-17, sim
@@ -1966,13 +2289,26 @@ end
 -- A docked turtle with nothing booked has nothing to say.
 function atc.keepInBase()
     if not atc.ENABLED then return end
+    -- On its path out of every section: it says it is out -- which heals a lost leave -- and
+    -- on its path, so the path stays (sim w3_atc_leave_lost on (D)).
+    if atc.route == nil and atc.here() == nil and atc.path then
+        local now = os.epoch("utc")
+        if atc.owesUntil and now < atc.owesUntil and _self.posFixed
+           and not (atc.aliveAt and now - atc.aliveAt < atc.KEEPALIVE_S * 1000) then
+            atc.aliveAt = now
+            atc.send(proto.MSG.ATC_REPORT, { out = true, route = {}, onPath = true })
+            return
+        end
+        atc.keepAlive()
+        return
+    end
     if atc.route == nil and atc.here() == nil then
         -- OUT OF THE BASE, IT SAYS SO A WHILE (2026-11-17, T2 shakeout-side-h s002):
         -- node_215's ATC_LEAVE for DH, sent once as it stepped into the tunnel, was
         -- lost, and DH stayed booked, empty, until the 180 s sweep. The first of these
         -- the ATC hears lets its booking go. Only from a measured position.
         local now = os.epoch("utc")
-        if atc.owesUntil and now < atc.owesUntil and _self.posFixed
+        if atc.owesUntil and now < atc.owesUntil and _self.posFixed and not atc.claiming
            and not (atc.aliveAt and now - atc.aliveAt < atc.KEEPALIVE_S * 1000) then
             atc.aliveAt = now
             atc.send(proto.MSG.ATC_REPORT, { out = true, route = {} })
@@ -1987,11 +2323,28 @@ function atc.steppedOut()
     atc.aliveAt = nil
 end
 
--- Done with the base: give back everything but the section it stands in.
-function atc.finish()
+-- GIVING WAY BEFORE ITS FIRST STEP IN, IT GIVES BACK WHAT IT WAS LET INTO (T2
+-- shakeout-payload-d, 2026-11-23). node_218, on its dock after the world restart,
+-- was let out (S1 J1 W1 DH), found a turtle in front of it, said STUCK and gave
+-- way -- and held S1, the section beside its dock, 45 min to the end of the run:
+-- it never stepped into the base, so it never stepped out of it, nothing cancelled
+-- the booking, and its keep-alives held it. Its neighbours could not measure their
+-- facing. The cancel goes once; the "out" reports after it heal a lost one.
+function atc.giveBackUnentered()
     if not atc.ENABLED then return end
-    atc.send(proto.MSG.ATC_CANCEL, { cur = atc.here() })
+    atc.finish()
+    atc.steppedOut()
+end
+
+-- Done with the base: give back everything but the section it stands in.
+-- keepPath: a departure done with its sections at the foot of the dispatch shaft keeps
+-- the path it is about to walk ((D), atc.takePath).
+function atc.finish(keepPath)
+    if not atc.ENABLED then return end
+    keepPath = keepPath and atc.path ~= nil
+    atc.send(proto.MSG.ATC_CANCEL, { cur = atc.here(), keepPath = keepPath or nil })
     atc.route = nil
+    if not keepPath then atc.path = nil end
 end
 
 -- The sections of the four blocks beside (x, y, z), asked for one at a time;
@@ -2006,10 +2359,12 @@ function atc.claimAround(x, y, z)
         if s and s ~= cur and not seen[s] then seen[s] = true; want[#want + 1] = s end
     end
     if #want == 0 or not atc.ensure() then return nil end
+    atc.claiming = true          -- held to measure: no "out" report meanwhile (atc.keepInBase)
     local got = {}
     for _, s in ipairs(want) do
         local r = atc.ask(proto.MSG.ATC_ENTER, { sec = s, cur = cur, route = { cur, s } })
         if not (r and r.ok) then
+            atc.lastRefusal = r and tostring(r.why) or "no answer from the ATC"
             atc.releaseAround(got)
             return false
         end
@@ -2020,16 +2375,233 @@ end
 
 function atc.releaseAround(list)
     for _, s in ipairs(list or {}) do atc.send(proto.MSG.ATC_LEAVE, { sec = s }) end
+    -- Its ATC_LEAVEs go once (T2 shakeout-payload-c, node_453: one lost, the claim
+    -- beside its dock stood for good and 8 bay-4 miners could never measure their
+    -- facing). Let go, it says it is out a while, as after stepping out of the base.
+    atc.claiming = nil
+    if atc.here() == nil then atc.steppedOut() end
 end
 
 -- Where it is and what it still needs, for an ATC that just booted.
 function atc.report()
     local cur = atc.here()
-    atc.send(proto.MSG.ATC_REPORT, { cur = cur, route = atc.remaining(cur), group = atc.group })
+    atc.send(proto.MSG.ATC_REPORT, { cur = cur, route = atc.remaining(cur), group = atc.group, onPath = atc.path and true or nil })
 end
 base.atc = atc
 
+-- A DELIVERY NEVER LEAVES ITS SUPPORT'S CHUNK (T2 shakeout-payload-e, 2026-11-23;
+-- Head Engineer ruling 2026-11-24). The support is the pair's chunk loader, and at
+-- Advanced Peripherals' default chunkyTurtleRadius = 0 it loads only the chunk it
+-- stands in. node_221 reached its destination 160,67,-2752, chunk 10,-172, with
+-- node_234 21 blocks back in chunk z -174, and stopped dead there: nothing else
+-- loads ground south of the base. So before a step into a new chunk -- and before
+-- ASCENDING -- the delivery asks its support where it is (SUPPORT_WHERE, carrying
+-- its own cells, so a support that lagged walks up behind it) and goes on the
+-- answer that puts its support in the chunk it is leaving. The ask is repeated
+-- for a lost message; the wait ends on the answer, or on the support giving up
+-- (JOB_ABORT), or -- the last line, as for a support whose delivery died (R4) --
+-- on SUPPORT_SILENT_S without a word from it. On only from base.setFollowGate:
+-- while its support is actually following it out in the world.
+base.SUPPORT_SILENT_S = 300
+function base.setFollowGate(on) _self.followGate = on and true or nil end
+function base.awaitSupportInChunk(why)
+    local partner = _self.partnerId
+    if not partner or not _self.modem then return true end
+    local cx, cz = math.floor(_self.pos.x / 16), math.floor(_self.pos.z / 16)
+    local nextAsk, heard, report = 0, os.epoch("utc"), nil
+    while _self.partnerId == partner do
+        if base.isRecalled() then return true end
+        local now = os.epoch("utc")
+        if now >= nextAsk then
+            nextAsk = now + 3000
+            local last2 = base.trailTail(2)
+            proto.send(_self.modem, proto.CH_LOCAL, proto.encode(proto.MSG.SUPPORT_WHERE, _self.id, partner,
+                { prev = #last2 == 2 and last2[1] or nil, tail = base.trailCornersTail(base.FOLLOW_TAIL_N) }))
+        end
+        local msg = base.receive(1)
+        if msg and msg.from == partner then
+            heard = os.epoch("utc")
+            local pl = type(msg.payload) == "table" and msg.payload or {}
+            if msg.type == proto.MSG.SUPPORT_HERE and type(pl.x) == "number" and type(pl.z) == "number" then
+                if math.floor(pl.x / 16) == cx and math.floor(pl.z / 16) == cz then return true end
+                -- Or in the cell right behind: as close as a one-block tunnel lets it come.
+                -- node_221's destination 160,67,-2752 is a chunk's first block; the cell
+                -- behind it is in the chunk before, and waiting for its support in its own
+                -- chunk there waited for good.
+                local b = base.trailTail(2)[1]
+                if b and #base.trailTail(2) == 2 and pl.x == b.x and pl.y == b.y and pl.z == b.z then return true end
+                nextAsk = os.epoch("utc") + 1000   -- not here yet: asked again as it walks up behind
+            elseif msg.type == proto.MSG.JOB_ABORT and (tonumber(msg.ts) or 0) >= (_self.jobSince or 0) then
+                logWarn(string.format("Support %s gave up (%s) at the edge of chunk %d,%d -- not going on without it",
+                    tostring(partner), tostring(pl.reason), cx, cz))
+                _self.partnerId = nil
+                return false
+            end
+        end
+        if os.epoch("utc") - heard > base.SUPPORT_SILENT_S * 1000 then
+            logWarn(string.format("Support %s silent %ds at the edge of chunk %d,%d -- taken for gone; calling it home",
+                tostring(partner), base.SUPPORT_SILENT_S, cx, cz))
+            -- CALLED HOME, NOT JUST DROPPED (sim w3_side_atc on 8cc17b2, 2026-11-24). node_35 took node_54 for
+            -- gone 5 s before a 300 s blackout ended and went home saying nothing; node_54, alive at the hole's
+            -- foot, waited 315 s for a partner that had stopped talking to it, in node_35's way home. The
+            -- come-home repeats (atc.keepPair), so one sent into the blackout is heard once the radio is back.
+            atc.callSupportHome(partner, nil)
+            _self.partnerId = nil
+            return false
+        end
+        report = report or waitReporter(function()
+            return string.format("waiting for my support %s to reach chunk %d,%d (%s)", tostring(partner), cx, cz, tostring(why))
+        end, os.clock())
+        report(os.clock())
+    end
+    return _self.partnerId ~= nil
+end
+
+-- The step that crosses into a new chunk waits for the support (above).
+function base.chunkGate(dir)
+    if not (_self.followGate and _self.partnerId and _self.role == proto.ROLE.DELIVERY) then return true end
+    if dir ~= "forward" and dir ~= "back" then return true end
+    local nx, nz = projectStep(dir)
+    if math.floor(nx / 16) == math.floor(_self.pos.x / 16) and math.floor(nz / 16) == math.floor(_self.pos.z / 16) then
+        return true
+    end
+    return base.awaitSupportInChunk(string.format("stepping into chunk %d,%d", math.floor(nx / 16), math.floor(nz / 16)))
+end
+
+-- (D), PATH-SCOPED BOOKINGS (Head Engineer ruling, 2026-11-24; sim w3_pair_server_crash, T2
+-- shakeout-payload-g node_234/node_231 at 190/191,60,-2813). A turtle that cannot dig walking back the
+-- departures' tunnel met a pair coming out along it, head-on. Inside the zone near the base (below the
+-- floor, within base.nearDepot) a departure books the cells it will walk -- its X-then-Z leg from the
+-- shaft's foot towards its destination -- and a turtle walking back books its way back; the ATC holds a
+-- request whose cells cross another party's until those are walked past. Cells are let go by moves:
+-- a turtle walking back as it passes them; a delivery with its support following PATH_MARGIN behind
+-- itself (its support is within a chunk of it, base.awaitSupportInChunk), and the rest once it has
+-- gone PATH_MARGIN cells beyond its path. A step into a zone cell off its path asks for it first.
+atc.PATH_MARGIN = 32
+local function cellKeyOf(c) return string.format("%d,%d,%d", c.x, c.y, c.z) end
+function atc.inZone(c) return c.y < CFG.FLOOR_Y and base.nearDepot(c) end
+function atc.corners(cells)
+    local out = {}
+    for i, c in ipairs(cells) do
+        local a, b = cells[i - 1], cells[i + 1]
+        if not a or not b or c.x - a.x ~= b.x - c.x or c.y - a.y ~= b.y - c.y or c.z - a.z ~= b.z - c.z then
+            out[#out + 1] = { x = c.x, y = c.y, z = c.z }
+        end
+    end
+    return out
+end
+-- The cells of a walk inside the zone: from its first cell in the zone to the next one out of it,
+-- less any section cells at either end -- the shaft's foot is DH's, which the ATC already lets one
+-- party at a time into: held as a path cell too, it held a pair going west for a whole walk back
+-- coming from the east (sim w3_retrace_long_walk). Section cells in the middle stay: a path is a line.
+function atc.zoneLeg(cells)
+    local out = {}
+    for _, c in ipairs(cells) do
+        if atc.inZone(c) then out[#out + 1] = c elseif #out > 0 then break end
+    end
+    while #out > 0 and atc.section(out[1].x, out[1].y, out[1].z) do table.remove(out, 1) end
+    while #out > 0 and atc.section(out[#out].x, out[#out].y, out[#out].z) do out[#out] = nil end
+    return out
+end
+-- move.to's way at one y: X first, then Z.
+function atc.lCells(a, b)
+    local out, x, z = { { x = a.x, y = a.y, z = a.z } }, a.x, a.z
+    while x ~= b.x do x = x + (b.x > x and 1 or -1); out[#out + 1] = { x = x, y = a.y, z = z } end
+    while z ~= b.z do z = z + (b.z > z and 1 or -1); out[#out + 1] = { x = x, y = a.y, z = z } end
+    return out
+end
+function base.setDepartDest(d) _self.departDest = d end
+function atc.departurePath()
+    local d = _self.departDest
+    if not (d and type(d.x) == "number" and type(d.z) == "number") then return nil end
+    local a = { x = W.WORLD_EXIT.x, y = W.WORLD_EXIT.y, z = W.WORLD_EXIT.z }
+    local leg = atc.zoneLeg(atc.lCells(a, { x = d.x, y = a.y, z = d.z }))
+    if #leg == 0 then return nil end
+    local corners = atc.corners(leg)
+    corners.kind = "out"
+    return corners
+end
+function atc.retracePath()
+    local rev = {}
+    for i = #trail.cells, 1, -1 do rev[#rev + 1] = trail.cells[i] end
+    local leg = atc.zoneLeg(rev)
+    if #leg == 0 then return nil end
+    local corners = atc.corners(leg)
+    corners.kind = "back"
+    -- standing in the zone already (rebooted out there), its first cell is the one it stands in
+    local c1 = corners[1]
+    corners.standing = c1.x == _self.pos.x and c1.y == _self.pos.y and c1.z == _self.pos.z or nil
+    return corners
+end
+function atc.takePath(corners)
+    local p = { list = {}, set = {}, idx = {}, walked = 0, at = 0, beyond = 0 }
+    for i, c in ipairs(corners) do
+        local a = corners[i - 1]
+        local seg = { c }
+        if a then         -- a straight line from a to c, along whichever one axis they differ on
+            seg = {}
+            local d = math.abs(c.x - a.x) + math.abs(c.y - a.y) + math.abs(c.z - a.z)
+            for k = 0, d do
+                local f = d > 0 and k / d or 0
+                seg[#seg + 1] = { x = math.floor(a.x + (c.x - a.x) * f + 0.5), y = math.floor(a.y + (c.y - a.y) * f + 0.5),
+                                  z = math.floor(a.z + (c.z - a.z) * f + 0.5) }
+            end
+        end
+        for j = a and 2 or 1, #seg do
+            local k = cellKeyOf(seg[j])
+            if not p.set[k] then p.list[#p.list + 1] = k; p.set[k] = true; p.idx[k] = #p.list end
+        end
+    end
+    atc.path = p
+end
+function atc.pathStep()
+    local p = atc.path
+    if not p then return end
+    local i = p.idx[cellKeyOf(_self.pos)]
+    -- Off it counts only once it has been on it: the way from its dock to the shaft is not "beyond".
+    if i then p.at, p.beyond = math.max(p.at, i), 0 elseif p.at > 0 then p.beyond = p.beyond + 1 end
+    local margin = (_self.partnerId and _self.followGate) and atc.PATH_MARGIN or 0
+    -- the cell it stands in stays its own: at the shaft's foot it still holds it until its climb is booked
+    local walked = math.max(0, p.at - math.max(margin, 1))
+    if p.beyond >= atc.PATH_MARGIN then walked = #p.list end
+    if walked > p.walked and (walked >= #p.list or walked - p.walked >= 8) then
+        p.walked = walked
+        atc.send(proto.MSG.ATC_PATH, { walked = walked })
+    end
+    if p.walked >= #p.list then
+        atc.path = nil
+        atc.steppedOut()        -- it says it is out a while, which heals a lost leave
+    end
+end
+-- Before a raw step: a zone cell off its path is asked for first (a dig-round's detour).
+function atc.pathAllow(dir)
+    local p = atc.path
+    if not p then return true end
+    local c = { x = _self.pos.x, y = _self.pos.y, z = _self.pos.z }
+    if dir == "up" then c.y = c.y + 1 elseif dir == "down" then c.y = c.y - 1 else c.x, c.z = projectStep(dir) end
+    local k = cellKeyOf(c)
+    -- A cell of a section (the dispatch shaft, DH) is the section's to grant: a delivery coming
+    -- down the shaft asked for 143,66,-2813 as a detour (sim w3_retrace_head_on).
+    if p.set[k] or not atc.inZone(c) or atc.section(c.x, c.y, c.z) then return true end
+    local r = atc.ask(proto.MSG.ATC_PATHADD, { cells = { c } })
+    if r and r.ok then
+        p.list[#p.list + 1] = k; p.set[k] = true; p.idx[k] = p.at
+        return true
+    end
+    -- The ATC holds no path of its (it restarted, or a report let it go): there is nothing of
+    -- its to keep, and waiting for a cell nobody will grant waited for good (sim w3_side_atc).
+    if r and r.why == "no path" then
+        atc.path = nil
+        return true
+    end
+    logInfo(string.format("Detour into %d,%d,%d not booked (%s) -- waiting", c.x, c.y, c.z,
+        tostring(r and r.why or "no answer from the ATC")))
+    return false
+end
+
 local function tryMove(digFn, dir)
+    -- Parked (duplicate_id): no step, whatever asks for one, until a person sees to it.
+    while _self.parked do napHeeding(10) end
     -- NO TURTLE MOVES AFTER BOOT ON A GUESS (recovery layer release 2). Only
     -- miners ever called waitForPositionFix; delivery and support moved on
     -- whatever initPosition guessed ("Facing assumed north") -- the failure that
@@ -2055,7 +2627,15 @@ local function tryMove(digFn, dir)
           and not _self.autonomousReturn
           and not _self.homing
           and not (_self.role == proto.ROLE.SUPPORT and _self.partnerId)
-          and not (atc.ENABLED and atc.here()) do
+          and not (atc.ENABLED and atc.here())
+          -- Nor a turtle holding an admitted booking or a path: what it holds, every turtle
+          -- behind it waits for. node_221, admitted with node_225, paused on its dock -- in no
+          -- section -- and held DH J1 N1 W1 10 minutes (T2 shakeout-payload-g, 02:53).
+          and not (atc.ENABLED and (atc.route ~= nil or atc.path ~= nil))
+          -- Nor a turtle inside a single-wide shared column (a hole's, at any height): it finishes the
+          -- traversal. T2 shakeout-payload-j: 239 pauses in the climb shaft by 34 miners, 11 stacked at
+          -- 143,98-108, 53 give-ups (Head Engineer, from the user's rule: logic, not a timer).
+          and not W.inHoleColumn(_self.pos) do
         -- Escape hatch for a solo miner holding a placed loader (see
         -- base.setServerDownEscape). nil for every other role, so their loop
         -- body stays exactly `sleep(2)`. pcall'd so a faulty predicate can
@@ -2072,7 +2652,7 @@ local function tryMove(digFn, dir)
                 _self.pos.x, _self.pos.y, _self.pos.z, dir)
         end, now)
         downReport(now)
-        sleep(2)
+        napHeeding(2)
     end
 
     -- Geofence: refuse any move that would leave the placed loader's footprint,
@@ -2145,6 +2725,7 @@ local function tryMove(digFn, dir)
         atcFrom, atcInto = atc.here(), atc.section(nx, ny, nz)
         if atcInto and atcInto ~= atcFrom then atc.waitEnter(atcInto, atcFrom) end
     end
+    if not base.chunkGate(dir) then return false, "support not with me at a chunk's edge" end
     local inBase = atcFrom ~= nil or atcInto ~= nil
 
     local maxDig      = (digFn and _self.canDig) and 12 or CFG.MOVE_RETRIES
@@ -2157,6 +2738,8 @@ local function tryMove(digFn, dir)
     local blockReport     = nil
 
     while true do
+        -- Parked while it waited here (napHeeding took the PARK): no step.
+        while _self.parked do napHeeding(10) end
         if jMove(dir) then
             applyMove(dir)
             atc.progressed()
@@ -2199,7 +2782,10 @@ local function tryMove(digFn, dir)
             -- than meet it head-on (sim w3_dead_turtle_lane).
             if turtleWaits == 1 then
                 local okR, revived = pcall(base.reviveIfOff, dir)
-                if okR and revived and inBase then return false, "turned on a stopped turtle in my way -- giving way" end
+                if okR and revived and inBase then
+                    if atcFrom == nil then atc.giveBackUnentered() end
+                    return false, "turned on a stopped turtle in my way -- giving way"
+                end
             end
             if inBase then atc.stalled("blocked by a turtle moving " .. dir); atc.keepAlive() end
             -- ITS JOB HANDED BACK, IT GIVES WAY (the card "a turtle that handed its job
@@ -2211,6 +2797,7 @@ local function tryMove(digFn, dir)
                 atc.handedBack = nil
                 logWarn(string.format("My job is handed back and a turtle blocks me %s at %d,%d,%d -- giving way",
                     dir, _self.pos.x, _self.pos.y, _self.pos.z))
+                if atcFrom == nil then atc.giveBackUnentered() end
                 return false, "stuck: my job is handed back -- giving way"
             end
             blockReport = blockReport or waitReporter(function()
@@ -2252,7 +2839,11 @@ local function tryMove(digFn, dir)
                 end
             end
             -- Back off progressively: 0.5s → 1s → 1.5s → 2s (cap)
-            sleep(math.min(2.0, 0.5 * turtleWaits))
+            napHeeding(math.min(2.0, 0.5 * turtleWaits))
+        elseif isComputerBlock(dir) then
+            -- A computer is in the way: never dug, and it will not move -- the caller routes another way.
+            logWarn(string.format("A computer blocks %s at %d,%d,%d -- not digging it", dir, _self.pos.x, _self.pos.y, _self.pos.z))
+            return false, "would_dig_computer (" .. dir .. ")"
         else
             -- Static block (terrain, gravel, etc.) — dig it
             digAttempts = digAttempts + 1
@@ -2380,7 +2971,7 @@ function atc.holdSlot(line, prefer, maxS)
                 last and tostring(last.why) or "no answer from the ATC", _self.pos.x, _self.pos.y, _self.pos.z)
         end, now)
         report(now)
-        sleep(r and 2 or 3)
+        napHeeding(r and 2 or 3)
     end
 end
 
@@ -2668,7 +3259,7 @@ function base.depart(noDescend)
     end
     local ok, a, b = pcall(departImpl, noDescend)
     _self.holePendingTo = nil
-    atc.finish()
+    atc.finish(ok and a == true and not noDescend)
     atc.group = nil
     atc.pair = nil
     if not ok then error(a, 0) end
@@ -2736,7 +3327,7 @@ function departImpl(noDescend)
         -- R2: let out only with its support, as one unit (atc.lua); it waits here, on
         -- its dock. A pair the server called off (its support dropped out) ends it.
         atc.pair = _self.partnerId
-        local bookedOut, whyNot = atc.book(route, "departure", atc.pairStillOn)
+        local bookedOut, whyNot = atc.book(route, "departure", atc.pairStillOn, atc.departurePath())
         if not bookedOut then return false, whyNot end
         local ok, err = move.followRoute(route)
         if not ok then return false, "departure route failed: " .. (err or "?") end
@@ -3156,15 +3747,30 @@ function home.retrace(why)
     -- the end of the run (sim w3_side_atc). So the shaft and the way home inside
     -- are asked for out in the open tunnel, where a delivery coming the other way
     -- digs round a turtle in its path; once they are its, nobody comes down.
-    local booked = not atc.ENABLED
+    -- (D): ITS WAY BACK IS BOOKED AT THE ZONE'S EDGE, THE CLIMB AT THE SHAFT. Booked at the
+    -- edge, the shaft and the way home inside held every departure, whichever way it went,
+    -- for the whole walk back (sim w3_retrace_head_on). Its path keeps a departure the other
+    -- way off its cells; at the shaft's foot -- still holding the cell it stands in -- it asks
+    -- for the shaft and the way home, and that ends its path.
+    local booked, climbed = not atc.ENABLED, not atc.ENABLED
+    local path = atc.ENABLED and atc.retracePath() or nil
+    if not path then booked = climbed end
     while #trail.cells > 1 and not (_self.pos.y == CFG.FLOOR_Y and base.isInsideBuilding(_self.pos)) do
         local n = #trail.cells
         local p = trail.cells[n - 1]
-        if not booked and (base.nearDepot(p) or base.nearDepot(_self.pos)) then
+        local atShaft = atc.section(p.x, p.y, p.z) == "DH"      -- the dispatch shaft, not a section on the way
+        if not booked and path and (base.nearDepot(p) or base.nearDepot(_self.pos)) then
             booked = true
+            atc.book({}, "back the way I came (its path)", nil, path)
+        end
+        if not climbed and (atShaft or (not path and (base.nearDepot(p) or base.nearDepot(_self.pos)))) then
+            climbed, booked = true, true
             atc.book(atc.join({ { x = W.WORLD_EXIT.x, y = W.WORLD_EXIT.y, z = W.WORLD_EXIT.z },
                                 { x = W.DISPATCH_HOLE.x, y = CFG.FLOOR_Y, z = W.DISPATCH_HOLE.z } },
-                W.internalReturnRouteFrom(_self.dock, W.DISPATCH_HOLE.x, W.DISPATCH_HOLE.z)), "back the way I came")
+                W.internalReturnRouteFrom(_self.dock, W.DISPATCH_HOLE.x, W.DISPATCH_HOLE.z)), "back the way I came", nil,
+                -- the cell it stands in goes with it: asking anew ends its path, and waiting
+                -- for the shaft it would stand in a cell a departure could be let out into
+                path and { { x = _self.pos.x, y = _self.pos.y, z = _self.pos.z }, kind = "back", standing = true } or nil)
         end
         local ok, err = move.to(p.x, p.y, p.z)
         if not ok then
@@ -3617,6 +4223,7 @@ function base.ledger.registerKind(kind, spec)
     base.ledger._kinds[kind] = spec
 end
 
+base.ledger.RECOVER_REACH = 4      -- cells: how far from where it placed an item a rebooted turtle walks back
 -- Any recovery that cannot finish keeps the record -- it is the only evidence
 -- -- and says where, so a person can go and get it.
 function base.ledger.needsHands(kind, e, reason)
@@ -3658,6 +4265,22 @@ function base.ledger.recover(kind)
     local dir = (e.face == "down" and "down") or (e.face == "up" and "up") or "forward"
     base.waitForPositionFix("recovering the " .. kind, dir ~= "forward")
     local at = e.turtleAt or {}
+    -- A FEW CELLS OFF, IT GOES BACK (sim w3_delivery_ec_reboot W3_AFTER_CHEST; T2 shakeout-
+    -- payload-d). A delivery steps off its ender chest to put its regular chests down; rebooted
+    -- there -- one cell away -- it left the chest in the world for hands, and the order failed.
+    -- With GPS on it, within RECOVER_REACH of where it stood, it walks back without digging --
+    -- a chest it just placed may be on the way -- and the checks below still decide: aimed at
+    -- the recorded face, the block must be the item. Further, or blocked: hands, as before.
+    if _self.posFixed and type(at.x) == "number" and type(at.y) == "number" and type(at.z) == "number"
+       and (_self.pos.x ~= at.x or _self.pos.y ~= at.y or _self.pos.z ~= at.z)
+       and math.abs(_self.pos.x - at.x) + math.abs(_self.pos.y - at.y) + math.abs(_self.pos.z - at.z) <= L.RECOVER_REACH then
+        logInfo(string.format("Ledger: the %s was placed from %d,%d,%d -- going back there from %d,%d,%d",
+            kind, at.x, at.y, at.z, _self.pos.x, _self.pos.y, _self.pos.z))
+        local couldDig = _self.canDig
+        _self.canDig = false
+        pcall(move.to, at.x, at.y, at.z)
+        _self.canDig = couldDig
+    end
     if _self.pos.x ~= at.x or _self.pos.y ~= at.y or _self.pos.z ~= at.z then
         return L.needsHands(kind, e, "not_where_it_was_placed")
     end
@@ -4640,7 +5263,16 @@ function base.sendComplete(result)
     -- no "Job complete" on the server, and without this line "never sent" and
     -- "sent and lost" look identical. It rides the log outbox, so it can arrive
     -- after the fact even when the message itself did not.
-    local sent = comms.toServer(proto.MSG.JOB_COMPLETE, proto.payloadJobComplete(_self.jobId, result))
+    -- REPEATED UNTIL THE SERVER HAS IT, as a JOB_FAILED is (sim w3_side_atc: working through a
+    -- server outage, node_35 finished job_0050 with the server down; the one JOB_COMPLETE was
+    -- lost, the job stayed open for good, and two later orders to its destination were never sent).
+    local cp = proto.payloadJobComplete(_self.jobId, result)
+    if _self.jobId then
+        local now = os.epoch("utc")
+        _self.completesOut = _self.completesOut or {}
+        _self.completesOut[_self.jobId] = { p = cp, at = now, untilMs = now + 600000 }
+    end
+    local sent = comms.toServer(proto.MSG.JOB_COMPLETE, cp)
     logInfo(string.format("JOB_COMPLETE sent for %s%s", tostring(_self.jobId),
         sent and "" or " -- the send FAILED (no modem)"))
     _self.status    = proto.STATUS.IDLE
@@ -4666,6 +5298,14 @@ function base.reportFailed(jobId, reason, recoverable)
     return p.failId
 end
 function base.keepFails(now)
+    for id, c in pairs(_self.completesOut or {}) do
+        if now >= c.untilMs then
+            _self.completesOut[id] = nil
+        elseif now - c.at >= FAIL_REPEAT_MS then
+            c.at = now
+            comms.toServer(proto.MSG.JOB_COMPLETE, c.p)
+        end
+    end
     if not _self.failsOut then return end
     for id, f in pairs(_self.failsOut) do
         if now >= f.untilMs then
@@ -4701,7 +5341,7 @@ function base.sendFailed(reason, recoverable)
     -- on without it: the delivery is out working, and this JOB_ABORT ended its job
     -- at the destination (sandbox/scenarios/w3_atc_partner_left.lua, 2026-11-12).
     if _self.partnerId and not tostring(reason):find("partner_left", 1, true) then
-        base.signalPartnerDirect(proto.MSG.JOB_ABORT, _self.partnerId, { reason = reason })
+        base.signalPartnerDirect(proto.MSG.JOB_ABORT, _self.partnerId, { reason = reason, jobId = _self.pairJobId })
     end
     base.reportFailed(_self.jobId, reason, recoverable)
     _self.status    = proto.STATUS.IDLE
@@ -5037,6 +5677,7 @@ function base.recoverLedger()
 end
 
 function base.run(jobHandler)
+    _self.running = true    -- heartbeats and the log outbox from here on (waitReporter)
     -- Before the loop, so before any job can reach this turtle. pcall'd: a
     -- recovery that throws must not stop the turtle running at all.
     local lok, lerr = pcall(base.recoverLedger)

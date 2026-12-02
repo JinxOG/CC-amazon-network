@@ -157,6 +157,53 @@ end
 -- The partner's own booking counts whatever group it carries (2026-11-17): rebuilt
 -- after an ATC restart from its report, a delivery in DH had none, and its support
 -- was held "after an older request" for the DH its delivery held for it.
+-- (D), PATH-SCOPED BOOKINGS (Head Engineer ruling, 2026-11-24). Sim w3_pair_server_crash and T2
+-- shakeout-payload-g: a support walking back the departures' tunnel -- it cannot dig -- met a pair
+-- coming out along it, head-on, and both gave up after 120 s. A booking may carry the cells its turtle
+-- will walk in the zone near the base, as corners (p.path); a request whose path shares a cell with
+-- another party's waits, told its place, until that party has walked past (op "path", by its moves --
+-- never a clock). A dig-round asks for its detour cells first (op "pathadd"). A report that does not
+-- say it is on its path (p.onPath) lets the path go: rebooted, a turtle has forgotten it.
+local function cellKey(x, y, z) return string.format("%d,%d,%d", x, y, z) end
+local function expandPath(corners)
+    if type(corners) ~= "table" or #corners == 0 then return nil end
+    local list, set = {}, {}
+    for i, c in ipairs(corners) do
+        if type(c) ~= "table" or type(c.x) ~= "number" or type(c.y) ~= "number" or type(c.z) ~= "number" then return nil end
+        local a = corners[i - 1]
+        if a then
+            local d = math.abs(c.x - a.x) + math.abs(c.y - a.y) + math.abs(c.z - a.z)
+            if d == 0 or d > 4000 then return nil end
+            local sx, sy, sz = math.floor((c.x - a.x) / d), math.floor((c.y - a.y) / d), math.floor((c.z - a.z) / d)
+            if math.abs(sx) + math.abs(sy) + math.abs(sz) ~= 1 then return nil end
+            for k = 1, d do
+                local key = cellKey(a.x + sx * k, a.y + sy * k, a.z + sz * k)
+                list[#list + 1] = key; set[key] = true
+            end
+        else
+            local key = cellKey(c.x, c.y, c.z)
+            list[1] = key; set[key] = true
+        end
+    end
+    return { list = list, set = set, done = 0 }
+end
+-- The id of another party whose path, still to be walked, shares a cell with `path`; nil if none.
+-- Only a way out and a way back hold each other (path.kind "out" / "back"): turtles going the same way
+-- cannot meet head-on (sim w3_retrace_head_on: a pair going east waited behind one going west). A path
+-- of no kind holds every other.
+local function pathClash(st, path, id, group)
+    if not path then return nil end
+    for k, x in pairs(st.res) do
+        if x.path and x.id ~= id and not sameParty(st, k, id, group)
+           and not (path.kind and x.path.kind and path.kind == x.path.kind) then
+            for i = x.path.done + 1, #x.path.list do
+                if path.set[x.path.list[i]] then return x.id end
+            end
+        end
+    end
+    return nil
+end
+
 local function partnerIn(st, id, group)
     if group == nil then return false end
     for _, x in pairs(st.res) do
@@ -210,7 +257,10 @@ local function olderWaiterOverlaps(st, list, id, now, cur)
         local pw = w.pair and st.waiting[w.pair]
         local halfPair = w.pair ~= nil and not (pw and pw.pair == other and now - (pw.at or 0) <= CFG.PAIR_FRESH_MS)
         if other ~= id and w.since < since and now - w.at < 10000 and not myTurn and not sameParty and not halfPair then
-            local waitsForMe = false
+            -- held by this one's path ((D)): it waits for this one, so holds it back from nothing --
+            -- else, at the shaft's foot, a walker waiting for DH and a departure waiting for the
+            -- walker's cell each waited for the other (unit test, Head Engineer 2026-11-24)
+            local waitsForMe = w.pathBlockedBy == id
             for _, a in ipairs(w.list) do if holds[a] then waitsForMe = true end end
             if not waitsForMe then
                 for _, a in ipairs(w.list) do
@@ -282,6 +332,11 @@ function core.handle(st, id, p, now)
         end
     end
 
+    -- A duplicated id (ATC_BAN from the server): it holds nothing and is let into nothing; what it
+    -- gives back is taken.
+    if st.banned and st.banned[id] and p.op ~= "leave" and p.op ~= "cancel" then
+        return { ok = false, why = "refused: duplicate id" }
+    end
     if now < st.settleUntil then
         st.reports[id] = { cur = p.cur, route = p.route or {}, at = now, group = p.group }
         if p.op == "leave" or p.op == "cancel" or p.op == "report" then return { ok = true } end
@@ -294,22 +349,68 @@ function core.handle(st, id, p, now)
         -- ATC_LEAVEs were lost and DH stayed booked, empty, until the 180 s sweep. A
         -- section it entered and no longer stands in is left; from outside the base
         -- (out) its booking is done. Only a report that says where it stands counts.
+        -- EVERY HOLD OF ITS OWN, one-off claims too (T2 shakeout-payload-c, node_453:
+        -- the section beside its dock, claimed to measure its facing, stayed held when
+        -- its ATC_LEAVE was lost -- a one-off claim has no booking behind it, so the
+        -- report healed nothing and every message kept it alive; 8 bay-4 miners could
+        -- never measure theirs).
         local r = rid and st.res[rid]
-        if r and p.out then
-            drop(st, rid)
-            note(st, string.format("%s reports from outside the base: its booking is done", id))
+        local mine = {}
+        for k, x in pairs(st.res) do if x.id == id then mine[#mine + 1] = k end end
+        if not p.onPath then
+            for _, k in ipairs(mine) do
+                local x = st.res[k]
+                if x and x.path then
+                    x.path = nil
+                    note(st, string.format("%s reports without its path: path let go", id))
+                end
+            end
+        end
+        if #mine > 0 and p.out then
+            -- Out on its path ((D), sim w3_atc_leave_lost): its sections go, its path stays.
+            for _, k in ipairs(mine) do
+                local x = st.res[k]
+                if p.onPath and x and x.path then
+                    for _, s in ipairs(x.list) do removeFrom(queue(st, s), k) end
+                    x.list, x.entered = {}, {}
+                else
+                    drop(st, k)
+                end
+            end
+            note(st, string.format("%s reports from outside the base: its booking is done%s", id,
+                p.onPath and " (its path kept)" or ""))
             return { ok = true }
         end
-        if r and p.cur then
+        -- THE DISPATCH TUNNEL, DT (Head Engineer ruling, 2026-11-24): a turtle in there
+        -- says so in every report (cur = "DT"). One that names nowhere -- rebooted out
+        -- there, it has forgotten it is in it -- lets go of it, as of a one-off claim; a
+        -- stale DT would keep every departure in its dock.
+        if #mine > 0 and not p.cur then
+            local inDT = false
+            for _, k in ipairs(mine) do local x = st.res[k]; if x and x.entered.DT then inDT = true end end
+            if inDT then
+                core.handle(st, id, { op = "leave", sec = "DT" }, now)
+                note(st, string.format("%s reports from nowhere it names: let go of DT", id))
+            end
+        end
+        if #mine > 0 and p.cur then
             local keep = { [p.cur] = true }
             for _, s in ipairs(p.route or {}) do keep[s] = true end
-            local gone = {}
-            for s in pairs(r.entered) do if not keep[s] then gone[#gone + 1] = s end end
+            local gone, seenS = {}, {}
+            for _, k in ipairs(mine) do
+                local x = st.res[k]
+                if x then
+                    for s in pairs(x.entered) do
+                        if not keep[s] and not seenS[s] then seenS[s] = true; gone[#gone + 1] = s end
+                    end
+                end
+            end
             for _, s in ipairs(gone) do core.handle(st, id, { op = "leave", sec = s }, now) end
             if #gone > 0 then
                 note(st, string.format("%s reports from %s: left %s", id, p.cur, table.concat(gone, " ")))
             end
-            return { ok = true }
+            if rid then return { ok = true } end
+            rid = st.byTurtle[id]        -- only one-off claims: it is admitted where it stands, below
         end
         if p.cur and not rid then
             local nrid = admit(st, id, (p.route and #p.route > 0) and p.route or { p.cur }, p.cur, now, true)
@@ -320,7 +421,7 @@ function core.handle(st, id, p, now)
 
     if p.op == "request" then
         local list = p.route or {}
-        if #list == 0 then return { ok = true } end
+        if #list == 0 and not p.path then return { ok = true } end
         local r = rid and st.res[rid]
         if r and r.list[1] == list[1] and #r.list == #list then return { ok = true, rid = rid } end
         -- A NEW ROUTE IS THE END OF THE OLD ONE (2026-11-15). A turtle can be in one
@@ -345,27 +446,41 @@ function core.handle(st, id, p, now)
         if p.pair and p.cur == nil and not (st.byTurtle[p.pair] and st.res[st.byTurtle[p.pair]]) then
             local pw = st.waiting[p.pair]
             local w0 = st.waiting[id]
-            if not w0 then st.waiting[id] = { since = now, at = now, list = list, group = p.group, cur = p.cur, pair = p.pair }
-            else w0.at, w0.list, w0.group, w0.cur, w0.pair = now, list, p.group, p.cur, p.pair end
+            if not w0 then st.waiting[id] = { since = now, at = now, list = list, group = p.group, cur = p.cur, pair = p.pair, path = p.path, pathKind = p.pathKind }
+            else w0.at, w0.list, w0.group, w0.cur, w0.pair, w0.path, w0.pathKind = now, list, p.group, p.cur, p.pair, p.path, p.pathKind end
             if not (pw and pw.pair == id and pw.list and now - (pw.at or 0) <= CFG.PAIR_FRESH_MS) then
                 return withPlace(st, id, now, { ok = false, why = "waiting for partner" })
             end
             local free1, b1 = routeFree(st, list, id, p.group, p.cur)
             local free2, b2 = routeFree(st, pw.list, p.pair, pw.group, pw.cur)
+            local path1, path2 = expandPath(p.path), expandPath(pw.path)
+            if path1 then path1.kind = p.pathKind end
+            if path2 then path2.kind = pw.pathKind end
+            local c1 = free1 and pathClash(st, path1, id, p.group)
+            if c1 then free1, b1 = false, "path of " .. tostring(c1) end
+            local c2 = free2 and pathClash(st, path2, p.pair, pw.group)
+            if c2 then free2, b2 = false, "path of " .. tostring(c2) end
             if free1 and free2 then
                 local nrid = admit(st, id, list, p.cur, now, p.cur ~= nil)
                 st.res[nrid].group = p.group
+                st.res[nrid].path = path1
                 local prid = admit(st, p.pair, pw.list, pw.cur, now, pw.cur ~= nil)
                 st.res[prid].group = pw.group
+                st.res[prid].path = path2
                 st.waiting[id], st.waiting[p.pair] = nil, nil
                 st.lastLine = lineOf(list) or st.lastLine
                 note(st, string.format("admitted pair %s + %s: %s / %s", id, p.pair,
                     table.concat(list, " "), table.concat(pw.list, " ")))
                 return { ok = true, rid = nrid }
             end
+            if st.waiting[id] then st.waiting[id].pathBlockedBy = c1 or c2 or nil end
             return withPlace(st, id, now, { ok = false, why = "busy at " .. tostring(free1 and b2 or b1) })
         end
         local free, busyAt = routeFree(st, list, id, p.group, p.cur)
+        local path = expandPath(p.path)
+        if path then path.kind = p.pathKind end
+        local clash = free and pathClash(st, path, id, p.group)
+        if clash then free, busyAt = false, "path of " .. tostring(clash) end
         -- A turtle standing in a section (p.cur) is in the way of others whatever it
         -- waits for: fairness never holds it back, only occupancy (routeFree) does.
         -- Held back, it closed circles through chains of waiters -- one in DH behind
@@ -373,14 +488,25 @@ function core.handle(st, id, p, now)
         if free and (p.cur ~= nil or partnerIn(st, id, p.group) or not olderWaiterOverlaps(st, list, id, now, p.cur)) then
             local nrid = admit(st, id, list, p.cur, now, p.cur ~= nil)
             st.res[nrid].group = p.group
+            st.res[nrid].path = path
             st.waiting[id] = nil
             st.lastLine = lineOf(list) or st.lastLine
-            note(st, string.format("admitted %s: %s", id, table.concat(list, " ")))
+            note(st, string.format("admitted %s: %s%s", id, table.concat(list, " "),
+                path and string.format(" (path of %d cells)", #path.list) or ""))
             return { ok = true, rid = nrid }
         end
+        -- REFUSED, IT STILL HOLDS THE CELL IT STANDS IN ((D), sim w3_side_atc): asking anew
+        -- dropped its old booking above, and node_52, beside the shaft's foot asking for its
+        -- climb, held nothing -- node_36 was let out through that cell and came down into it.
+        if path and p.pathStanding then
+            local k0 = path.list[1]
+            local nrid = newRid(st)
+            st.res[nrid] = { id = id, list = {}, entered = {}, at = now, deafAt = deafNow(st, now), standing = true,
+                             path = { list = { k0 }, set = { [k0] = true }, done = 0, kind = path.kind } }
+        end
         local w = st.waiting[id]
-        if not w then st.waiting[id] = { since = now, at = now, list = list, group = p.group }
-        else w.at, w.list, w.group = now, list, p.group end
+        if not w then st.waiting[id] = { since = now, at = now, list = list, group = p.group, pathBlockedBy = clash or nil }
+        else w.at, w.list, w.group, w.pathBlockedBy = now, list, p.group, clash or nil end
         return withPlace(st, id, now, { ok = false, why = free and "after an older request" or ("busy at " .. tostring(busyAt)) })
     end
 
@@ -470,7 +596,9 @@ function core.handle(st, id, p, now)
                 table.insert(q, 1, arid)
                 return { ok = true }
             end
-            return { ok = false, why = "busy", ahead = #q }
+            -- Named: "busy" alone left two docked turtles waiting to the end of a run with no word
+            -- of which section, or whose (T2 shakeout-payload-h: N2, node_397's stale hold).
+            return { ok = false, why = string.format("busy at %s (%s)", s, tostring(st.res[q[1]] and st.res[q[1]].id or "?")), ahead = #q }
         end
         if headIsTurtle(st, s, id, r.group) then
             r.entered[s] = true
@@ -490,7 +618,7 @@ function core.handle(st, id, p, now)
                 r.entered[s] = true
                 return { ok = true }
             end
-            return { ok = false, why = "busy", ahead = #q }
+            return { ok = false, why = string.format("busy at %s (%s)", s, tostring(st.res[q[1]] and st.res[q[1]].id or "?")), ahead = #q }
         end
         return { ok = false, why = "ahead", ahead = #q }
     end
@@ -513,7 +641,7 @@ function core.handle(st, id, p, now)
                     for _, y in ipairs(x.list) do
                         for _, z in ipairs(queue(st, y)) do if z == k then any = true end end
                     end
-                    if not any then
+                    if not any and not x.path then
                         st.res[k] = nil
                         if st.byTurtle[id] == k then st.byTurtle[id] = nil end
                     end
@@ -523,8 +651,56 @@ function core.handle(st, id, p, now)
         return { ok = true }
     end
 
+    if p.op == "path" then
+        local n = tonumber(p.walked)
+        for _, x in pairs(st.res) do
+            if x.id == id and x.path and n then x.path.done = math.max(x.path.done, math.min(n, #x.path.list)) end
+        end
+        return { ok = true }
+    end
+
+    if p.op == "pathadd" then
+        local own
+        for _, x in pairs(st.res) do if x.id == id and x.path then own = x end end
+        if not own then return { ok = false, why = "no path" } end
+        local extra = { list = {}, set = {}, done = 0, kind = own.path.kind }
+        for _, c in ipairs(type(p.cells) == "table" and p.cells or {}) do
+            local one = expandPath({ c })
+            if not one then return { ok = false, why = "bad cell" } end
+            extra.list[#extra.list + 1] = one.list[1]; extra.set[one.list[1]] = true
+        end
+        if #extra.list == 0 then return { ok = false, why = "no cells" } end
+        local clash = pathClash(st, extra, id, own.group)
+        if clash then return { ok = false, why = "path of " .. tostring(clash) } end
+        for _, key in ipairs(extra.list) do
+            if not own.path.set[key] then own.path.list[#own.path.list + 1] = key; own.path.set[key] = true end
+        end
+        return { ok = true }
+    end
+
     if p.op == "cancel" then
-        for k, x in pairs(st.res) do if x.id == id then drop(st, k, p.cur) end end
+        for k, x in pairs(st.res) do
+            if x.id == id then
+                -- p.keep: a departure at the foot of the dispatch shaft keeps the dispatch
+                -- tunnel (DT) it is about to step into (sim w3_retrace_head_on: given back
+                -- there, the pair walked the tunnel without it).
+                local kept = false
+                if p.keep then for _, s in ipairs(x.list) do if s == p.keep then kept = true end end end
+                -- p.keepPath: a departure at the foot of the dispatch shaft keeps the cells
+                -- it is about to walk ((D)); its sections go.
+                if p.keepPath and x.path then kept = true end
+                if kept then
+                    local list = {}
+                    for _, s in ipairs(x.list) do
+                        if s == p.keep or (s == p.cur and x.entered[s]) then list[#list + 1] = s
+                        else removeFrom(queue(st, s), k); x.entered[s] = nil end
+                    end
+                    x.list = list
+                else
+                    drop(st, k, p.cur)
+                end
+            end
+        end
         -- done with the base (home, or out of the hole): no slot of its own any more
         for _, line in pairs(st.slots) do
             for k, sl in pairs(line) do if sl.id == id then line[k] = { freedAt = now, at = 0 } end end
@@ -533,6 +709,22 @@ function core.handle(st, id, p, now)
     end
 
     return { ok = false, why = "unknown op" }
+end
+
+-- A duplicated id (the server's ATC_BAN): every booking of it dropped, and it is refused from now on.
+function core.ban(st, id)
+    st.banned = st.banned or {}
+    st.banned[id] = true
+    local n = 0
+    for k, x in pairs(st.res) do if x.id == id then drop(st, k); n = n + 1 end end
+    st.waiting[id] = nil
+    note(st, string.format("%s banned (duplicate id): %d booking(s) dropped", id, n))
+end
+
+-- Its duplicate seen to (the server's ATC_UNBAN, on RELEASE_TURTLE): taken again.
+function core.unban(st, id)
+    if st.banned then st.banned[id] = nil end
+    note(st, string.format("%s unbanned (its duplicate seen to)", tostring(id)))
 end
 
 -- End of the settle window: rebuild from what the turtles said. Turtles standing
@@ -629,6 +821,7 @@ end
 local OPS = {
     [proto.MSG.ATC_REQUEST] = "request", [proto.MSG.ATC_ENTER] = "enter", [proto.MSG.ATC_LEAVE] = "leave",
     [proto.MSG.ATC_CANCEL] = "cancel", [proto.MSG.ATC_REPORT] = "report",
+    [proto.MSG.ATC_PATH] = "path", [proto.MSG.ATC_PATHADD] = "pathadd",
 }
 
 local function main()
@@ -661,7 +854,11 @@ local function main()
                         out = { ok = false, why = "atc error" }
                     end
                     out.nonce, out.epoch = pl.nonce, st.epoch
-                    if op ~= "leave" and op ~= "report" then reply(msg.from, pl.ch, out) end
+                    if op ~= "leave" and op ~= "report" and op ~= "path" then reply(msg.from, pl.ch, out) end
+                elseif msg.type == proto.MSG.ATC_BAN and msg.from == "server" and type(msg.payload) == "table" then
+                    pcall(core.ban, st, msg.payload.id)
+                elseif msg.type == proto.MSG.ATC_UNBAN and msg.from == "server" and type(msg.payload) == "table" then
+                    pcall(core.unban, st, msg.payload.id)
                 elseif msg.type == proto.MSG.UPDATE_ALL then
                     log("UPDATE_ALL -- updating")
                     proto.stageUpdateRef(msg.payload and msg.payload.ref)

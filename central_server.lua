@@ -762,6 +762,17 @@ function registry.release(id)
     state.operatorHolds[id] = nil
     registry.saveHolds()
     logInfo("Released hold on " .. id)
+    -- A DUPLICATE SEEN TO (the user's ruling, 2026-11-24: a player removes one copy and clears the hold).
+    -- From here the fleet recovers by itself: the turtle left moves again, the ATC takes it again, and a
+    -- later duplicate of the same id is caught again.
+    local t = state.registry[id]
+    if t and type(t.needsHands) == "string" and t.needsHands:find("^duplicate_id") then
+        t.needsHands = nil
+        if state.dupTrack then state.dupTrack[id] = nil end
+        sendTo(id, proto.MSG.UNPARK, {})
+        proto.send(state.modem, proto.CH_ATC, proto.encode(proto.MSG.ATC_UNBAN, "server", "atc", { id = id }))
+        logInfo(string.format("%s: duplicate_id released -- told to move again, and the ATC to take it", id))
+    end
 end
 
 function registry.saveHolds()
@@ -2861,6 +2872,16 @@ function jobQueue.acknowledge(jobId, turtleId, accepted, reason)
     local job = state.jobs[jobId]
     if not job then return end
     if accepted then
+        -- TOO LATE TO TAKE IT (2026-11-23, sim w3_side_atc): job_0071's pair was off
+        -- and the job back in the queue when node_32's accept of the first send came
+        -- in; taken, it left the job IN_PROGRESS with nobody on it -- never sent again,
+        -- never timed out, its destination blocked 3.5 h. Only the turtle the job is
+        -- assigned to can accept it.
+        if job.assignedTo ~= turtleId then
+            logInfo(string.format("Job %s: accept from %s ignored -- it is %s's now (%s)", jobId, tostring(turtleId),
+                tostring(job.assignedTo or "nobody"), tostring(job.status)))
+            return
+        end
         job.status    = JOB_STATUS.IN_PROGRESS
         job.updatedAt = os.epoch("utc")
         jobQueue._hist(jobId, "ack", turtleId)
@@ -3086,6 +3107,79 @@ end
 -- miner's next passing check wiped it within seconds ("back in service (was:
 -- needs_hands: fuel_chest ...)"), and on roles with no hardware check nothing
 -- ever cleared it. Cleared by the turtle's own "ledger_ok" report.
+-- A DUPLICATED TURTLE (T2 shakeout-payload-h, 2026-11-24; Head Engineer ruling). After the
+-- restart burst -- server kills with no save -- two physical turtles carried id 397: one
+-- id, two seq counters, transmitting in the same millisecond from 238 and 239,200,-2780.
+-- The ATC held the whole arrivals chain for the pair, and two docked turtles beside N2
+-- waited to the end of the run. A duplicate is two seq streams from one id BOTH advancing,
+-- interleaved, DUP_SWAPS times with each within DUP_WINDOW_MS of the other; a reboot also
+-- starts the seq again, but its old stream stops. Then: NEEDS HANDS (a player has to remove
+-- one copy), held from work, both copies told to PARK where they are, the ATC told to drop
+-- and refuse the id. Cleared only by a person (the operator's hold).
+registry.DUP_SWAPS, registry.DUP_WINDOW_MS = 6, 20000
+function registry.dupCheck(msg)
+    local id, seq = msg.from, tonumber(msg.seq)
+    local t = state.registry[id or ""]
+    if not t or not seq then return end
+    -- HEARD AGAIN, TOLD AGAIN (w3-duplicate-id-c, 2026-11-25; Head Engineer). A copy waiting in boot
+    -- recovery read nothing and never took the one PARK. Like a lost cancel, PARK is repeated whenever
+    -- the parked id is heard, at most every 30 s, until a person releases it.
+    if type(t.needsHands) == "string" and t.needsHands:find("^duplicate_id") then
+        state.parkResent = state.parkResent or {}
+        local nowP = os.epoch("utc")
+        if nowP - (state.parkResent[id] or 0) >= 30000 then
+            state.parkResent[id] = nowP
+            sendTo(id, proto.MSG.PARK, { reason = t.needsHands })
+        end
+        return
+    end
+    state.dupTrack = state.dupTrack or {}
+    local d, now = state.dupTrack[id], os.epoch("utc")
+    local pos = type(msg.payload) == "table" and type(msg.payload.position) == "table" and msg.payload.position or nil
+    if not d or now - d.hiAt > 60000 then
+        state.dupTrack[id] = { hi = seq, hiAt = now, hiPos = pos, swaps = 0, last = "hi",
+                               streams = { { seq = seq, at = now, pos = pos } } }
+        return
+    end
+    -- EVERY COPY'S PLACE (Head Engineer, 2026-11-24: a player removes all but one named copy, then
+    -- releases). A message joins the stream whose last seq is nearest below it; a stream silent 60 s is
+    -- forgotten. Only for naming the copies: the swaps below decide.
+    local best
+    for _, st in ipairs(d.streams) do
+        if st.seq < seq and seq - st.seq <= 1000 and (not best or st.seq > best.seq) then best = st end
+    end
+    if best then best.seq, best.at, best.pos = seq, now, pos or best.pos
+    elseif #d.streams < 8 then d.streams[#d.streams + 1] = { seq = seq, at = now, pos = pos } end
+    for i = #d.streams, 1, -1 do if now - d.streams[i].at > 60000 then table.remove(d.streams, i) end end
+    -- a swap: this message is from the other stream than the last one, and that other stream is live
+    if seq > d.hi then
+        if d.last == "lo" and now - d.loAt < registry.DUP_WINDOW_MS then d.swaps = d.swaps + 1 end
+        d.hi, d.hiAt, d.hiPos, d.last = seq, now, pos or d.hiPos, "hi"
+    elseif seq < d.hi - 2 and (not d.lo or seq > d.lo) then
+        if d.last == "hi" and d.lo and now - d.hiAt < registry.DUP_WINDOW_MS then d.swaps = d.swaps + 1 end
+        d.lo, d.loAt, d.loPos, d.last = seq, now, pos or d.loPos, "lo"
+    end
+    if d.swaps < registry.DUP_SWAPS or d.flagged then return end
+    d.flagged = true
+    local function at(p) return p and string.format("%s,%s,%s", tostring(p.x), tostring(p.y), tostring(p.z)) or "?" end
+    local detail = string.format("duplicate_id: %s heard at %s and %s", id, at(d.hiPos), at(d.loPos))
+    -- More copies after the first two, newest stream first.
+    local named = { [at(d.hiPos)] = true, [at(d.loPos)] = true }
+    table.sort(d.streams, function(a, b) return a.seq > b.seq end)
+    for _, st in ipairs(d.streams) do
+        local p = at(st.pos)
+        if st.pos and not named[p] then named[p] = true; detail = detail .. " and " .. p end
+    end
+    logError(string.format("NEEDS HANDS: %s — %s. Two turtles share this id: a player has to remove one. "
+        .. "Both are told to stay where they are, and the ATC drops the id.", id, detail))
+    t.needsHands = detail
+    registry.hold(id, detail)    -- saved: it outlasts a server restart, until RELEASE_TURTLE
+    sendTo(id, proto.MSG.PARK, { reason = detail })
+    state.parkResent = state.parkResent or {}
+    state.parkResent[id] = os.epoch("utc")
+    proto.send(state.modem, proto.CH_ATC, proto.encode(proto.MSG.ATC_BAN, "server", "atc", { id = id, reason = detail }))
+end
+
 function registry.flagNeedsHands(id, detail)
     local t = state.registry[id or ""]
     if not t then return end
@@ -3409,6 +3503,26 @@ function jobQueue.noteWorking(jobId, turtleId)
     logInfo(string.format(
         "Job %s: no JOB_ACK arrived, but %s reports it as its job — accepted on "
         .. "that evidence rather than recalling it", jobId, turtleId))
+end
+
+-- A LOST CANCEL HEALS AT THE NEXT HEARTBEAT (sim w3_side_atc on 4d2617c, 2026-11-24; Head Engineer
+-- ruling). In a radio blackout the server timed out node_56 and cancelled its support job job_0042 with
+-- a RECALL it never heard; after the blackout node_56 carried on with job_0042, held DH J1 N1 W1 for 3
+-- minutes waiting for an old partner, and only its own 180 s timer ended it. Every heartbeat names the
+-- turtle's job: one naming a job this server cancelled gets the cancel again, at most every 30 s.
+function jobQueue.recallCancelled(jobId, turtleId)
+    if not jobId or not turtleId then return end
+    local job = state.jobs[jobId]
+    if not job or job.status ~= JOB_STATUS.CANCELLED then return end
+    state.cancelResent = state.cancelResent or {}
+    local key, now = jobId .. "|" .. turtleId, os.epoch("utc")
+    local last = state.cancelResent[key]
+    if last and now - last < 30000 then return end
+    state.cancelResent[key] = now
+    sendTo(turtleId, proto.MSG.RECALL, proto.payloadRecall("job_cancelled"))
+    if not last then
+        logWarn(string.format("%s still reports %s, which was cancelled -- its cancel sent again", turtleId, jobId))
+    end
 end
 
 function jobQueue.checkAckTimeouts()
@@ -4252,6 +4366,7 @@ handlers[proto.MSG.HEARTBEAT] = function(msg)
         -- Every heartbeat carries the turtle's current jobId. That is the
         -- evidence that makes a lost JOB_ACK survivable.
         jobQueue.noteWorking(p.jobId, msg.from)
+        jobQueue.recallCancelled(p.jobId, msg.from)
         -- ACK only known turtles so their missed counter resets and they never re-register spuriously
         sendTo(msg.from, proto.MSG.HEARTBEAT_ACK, { ts = os.epoch("utc") })
         registry.reSendOnHeartbeat(msg.from, p.status)
@@ -4567,6 +4682,16 @@ function jobQueue.ownedByAnother(jobId, from, what)
 end
 
 handlers[proto.MSG.JOB_COMPLETE] = function(msg)
+    -- ACKNOWLEDGED, AND TAKEN ONCE (sim w3_side_atc): the turtle repeats its JOB_COMPLETE until
+    -- JOB_COMPLETE_ACK; a repeat of one already recorded completes nothing twice.
+    sendTo(msg.from, proto.MSG.JOB_COMPLETE_ACK, { jobId = msg.payload.jobId })
+    -- A repeat from the same turtle is nothing new; its first is handled as it always was
+    -- (a support's own JOB_COMPLETE still completes its linked job's record: w3_atc_leave_lost).
+    state.completeSeen = state.completeSeen or { set = {}, order = {} }
+    if state.completeSeen.set[tostring(msg.payload.jobId) .. "|" .. tostring(msg.from)] then return end
+    state.completeSeen.set[tostring(msg.payload.jobId) .. "|" .. tostring(msg.from)] = true
+    state.completeSeen.order[#state.completeSeen.order + 1] = tostring(msg.payload.jobId) .. "|" .. tostring(msg.from)
+    if #state.completeSeen.order > 500 then state.completeSeen.set[table.remove(state.completeSeen.order, 1)] = nil end
     if jobQueue.ownedByAnother(msg.payload.jobId, msg.from, "JOB_COMPLETE") then return end
     jobQueue.complete(msg.payload.jobId)
     pcall(dispatcher.tick)
@@ -6854,6 +6979,9 @@ function server.run()
                 blockedUntil = t.dispatchBlockedUntil or nil,
                 -- An operator's hold (HOLD_TURTLE), with its reason.
                 held = state.operatorHolds and state.operatorHolds[id] or nil,
+                -- Docked since its last job: a delivery or support is only offered work so (getIdle's
+                -- dockOk). Only when set (payload size).
+                dockedSinceJob = t.dockedSinceJob and true or nil,
                 -- Set only for a hardware fault: something only a person in the
                 -- world can fix. Distinct from a timed bench, which clears itself.
                 needsHands = t.needsHands or t.ledgerNeedsHands or nil,
@@ -7506,6 +7634,7 @@ function server.run()
                     end
                 end
                 if valid then
+                    pcall(registry.dupCheck, msg)
                     local handler = handlers[msg.type]
                     if handler then
                         local ok, err = timed("handler:" .. tostring(msg.type), function() handler(msg) end)
