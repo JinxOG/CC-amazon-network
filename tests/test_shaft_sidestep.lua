@@ -508,7 +508,9 @@ return {
         local guard = src:sub(scanAt, homeAt)
         assert_eq(guard:find("if loader_state.hasPlaced() then return end", 1, true) ~= nil, true,
             "a standing loader is boot recovery's job, not this")
-        assert_eq(guard:find("if base.isInsideBuilding(base.getPos()) then return end", 1, true) ~= nil, true)
+        assert_eq(guard:find("if base.isHomeOnFloor(base.getPos()) then return end", 1, true) ~= nil, true,
+            "ON the floor, not merely over the footprint: the half-space check made a miner stranded on the sky "
+            .. "lane above the base answer 'I am already home' and never fly (node_183, 2026-12-01)")
     end,
 
     -- The double reboot of 2026-10-08: node_181, 183 and 184 took this path,

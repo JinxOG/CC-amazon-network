@@ -492,6 +492,18 @@ DT_WIRED = ("the dock tidy banks with noDig instead of refusing on the station c
            "(SOURCE-ONLY, weaker)")
 D_CHAIN = "noDig survives every hop from the dock tidy to the bank (SOURCE-ONLY, weaker)"
 
+# -- A turtle that boots in the sky OVER the base (2026-12-01, w1-flight-restart-b) --------------------------------
+# isInsideBuilding is a half-space (y >= FLOOR_Y, no ceiling), so a turtle stranded on the sky lane above the depot
+# read as "inside the building" and was sent down the INTERNAL TAXIWAY onto the base roof at y 86-87. These mutants
+# put each half of the fix back the way it was.
+SKY_TAXI   = "a miner booting in the sky OVER the base does not take the internal taxiway"
+SKY_SAID   = "and it is treated as a field reboot, so it announces where it is"
+SKY_DOCK   = "a stuck turtle in the sky above its own dock does not tell the server it is docked"
+# NOT the "directly above its own dock column" test: with the building check fixed, dropping atDock's height
+# still reaches the outside-the-building branch, so that test stayed green and the mutant SURVIVED. The damage
+# only shows for a turtle holding a stuck_no_fix report, whose "docked" releases the server's hold.
+SKY_RECALL = "a recall to a sky turtle over the base uses the floor-aware check (SOURCE-ONLY, weaker)"
+
 MUTANTS = [
     # ── The per-ore pick (replaces mineOreList's table.sort) ────────────────
     #
@@ -2634,6 +2646,22 @@ MUTANTS = [
 
     ("the role parse finds nothing", "tests/test_deploy_manifest.lua",
      [("    for name, body in rolesBlock:gmatch(", '    for name, body in (""):gmatch(')], MANIFEST),
+
+    ("the building check loses its ceiling again, so sky over the base counts as inside", "turtle_base.lua",
+     [('    return pos.y == CFG.FLOOR_Y and base.isInsideBuilding(pos)',
+       '    return base.isInsideBuilding(pos)')], SKY_TAXI),
+
+    ("boot homing goes back to the half-space check", "turtle_base.lua",
+     [('        local insideBuilding = base.isHomeOnFloor(p)',
+       '        local insideBuilding = base.isInsideBuilding(p)')], SKY_SAID),
+
+    ("'at my dock' goes back to comparing x and z only", "turtle_base.lua",
+     [('        local atDock = (p.y == CFG.FLOOR_Y and p.x == _self.dock.x and p.z == _self.dock.z)',
+       '        local atDock = (p.x == _self.dock.x and p.z == _self.dock.z)')], SKY_DOCK),
+
+    ("the recall's route choice goes back to the half-space check", "turtle_base.lua",
+     [('                local insideBuilding = base.isHomeOnFloor(_self.pos)',
+       '                local insideBuilding = base.isInsideBuilding(_self.pos)')], SKY_RECALL),
 ]
 
 # Deliberately NOT in the list above, recorded so nobody adds it back and reads

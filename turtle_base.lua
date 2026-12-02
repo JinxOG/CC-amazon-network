@@ -248,6 +248,24 @@ function base.isInsideBuilding(pos)
         and pos.z >= BUILDING.minZ and pos.z <= BUILDING.maxZ
 end
 
+-- IN the building, not merely in the column of sky above it.
+--
+-- isInsideBuilding above is a HALF-SPACE: `y >= FLOOR_Y` with no ceiling, so a turtle on the sky lane at y 200 over the
+-- footprint reads as "inside". That is deliberate and fine for "am I near the depot", and it is wrong for every
+-- decision about HOW TO GET HOME. It cost node_183 its job on 2026-12-01 (w1-flight-restart-b): stranded mid-flight at
+-- 209,200,-2813 by a restart, it booted perfectly -- GPS, facing, journal agreeing, its old dock remembered -- then
+-- homeAfterBoot judged it "inside the building", sent it down the INTERNAL TAXIWAY, and it descended 112 blocks onto
+-- the base roof: "Return home failed at 209,88,-2813: stuck down: blocked (down)". Probed on that run's saved world,
+-- the roof is a solid plane at y 86-87 right across the footprint, open above and open just off it. There is nothing
+-- to dig -- it is the user's base -- and the fleet already has the right route for this, the one a field reboot uses:
+-- the sky holding line and the arrivals hole under the ATC.
+--
+-- Six places in this file already spell this out as `y == CFG.FLOOR_Y and base.isInsideBuilding(...)`, which is the
+-- same idea without a name. This is that idea, named, so the sites that choose a route home can say what they mean.
+function base.isHomeOnFloor(pos)
+    return pos.y == CFG.FLOOR_Y and base.isInsideBuilding(pos)
+end
+
 -- Within 32 blocks of the building's footprint, at ANY height: the dispatch and
 -- arrivals holes are one-block shafts that turtles queue in, and the sky return
 -- comes down a column over the arrivals hole. Nothing may step sideways here.
@@ -1301,6 +1319,7 @@ function base.setBootGuardForTest(on) _self.bootGuard = on end
 function base.setRoleForTest(r) _self.role = r end
 function base.setDockForTest(d) _self.dock = d end
 function base.setHomingForTest(on) _self.homing = on end
+function base.setSaidStuckNoFixForTest(on) _self.saidStuckNoFix = on end   -- test seam
 
 function base.hasPositionFix() return _self.posFixed == true and _self.facingKnown == true end
 
@@ -5463,8 +5482,14 @@ function base.homeAfterBoot()
             base.waitForPositionFix("boot: choosing a route home")
         end
         local p = _self.pos
-        local insideBuilding = base.isInsideBuilding(p)
-        local atDock = (p.x == _self.dock.x and p.z == _self.dock.z)
+        -- ON THE FLOOR, not merely over the footprint -- see base.isHomeOnFloor. The internal taxiway is only valid
+        -- from floor level, as this function's own header has always said, and a turtle stranded on the sky lane over
+        -- the base used to satisfy the old half-space check and be sent down it onto the roof.
+        local insideBuilding = base.isHomeOnFloor(p)
+        -- AND "AT MY DOCK" NEEDS THE HEIGHT TOO. This compared x and z only, so a turtle 133 blocks straight above its
+        -- own dock column counted as standing on it: it would then either do nothing at all, or -- if it had reported
+        -- stuck_no_fix -- tell the server it was docked from the sky, which releases the hold that was keeping it safe.
+        local atDock = (p.y == CFG.FLOOR_Y and p.x == _self.dock.x and p.z == _self.dock.z)
         if insideBuilding and not atDock then
             logInfo(string.format("Not at dock (%d,%d) — homing from (%d,%d)...",
                 _self.dock.x, _self.dock.z, p.x, p.z))
@@ -5568,15 +5593,52 @@ function base.init(role)
     end
     register(role == proto.ROLE.MINER and BOOT_REGISTER_ATTEMPTS or nil)
     base.homeAfterBoot()
-    -- Startup homing may have set status to RETURNING — reset to IDLE now we're docked.
+    base.finishBoot()
+end
+
+-- READY MEANS HOME. The end of boot, for every role.
+--
+-- This used to be four unconditional lines in base.init, under the comment "reset to IDLE now we're docked" -- and
+-- nothing checked that we were. On 2026-12-01 node_183 came out of boot stopped on the base roof at 209,88,-2813,
+-- after its homing had returned false, and still logged
+--
+--     Ready. Fuel:97929/100000  Pos:209,88,-2813  Dock:bay 2 row A
+--
+-- as IDLE. The server took it at its word, dispatched job_0206, and the job failed after three departure retries.
+-- The user's rule is that no jam is papered over, and a turtle that announces itself ready from the sky papers over
+-- its own.
+--
+-- RETURNING rather than silence (the spec owner's ruling, option 2). The server, the dashboard and the run report all
+-- already understand RETURNING -- central_server treats a miner flying home after a reboot as not idle until it
+-- reports DOCKED -- so saying it costs nothing and names the gap. Withholding Ready quietly would leave the same gap
+-- unnamed, and W3's rescue logic keys on exactly these statuses: a RETURNING turtle is on its way, not stranded.
+--
+-- AND NO CRY FOR HANDS HERE. Being off the dock at the end of boot is not yet a failure: a miner's flight home is
+-- deliberately deferred to its job handler, which has not run yet. needs_hands belongs where the flight actually
+-- fails -- ore_turtle's "did NOT reach the dock" tail -- not at boot, where it would fire on every healthy recovery.
+function base.finishBoot()
+    local p = _self.pos
+    local home = _self.dock ~= nil
+        and p.y == CFG.FLOOR_Y and p.x == _self.dock.x and p.z == _self.dock.z
+    _self.jobId = nil
+    if not home then
+        base.setStatus(proto.STATUS.RETURNING)
+        -- Deliberately NOT facing the dock: it is not at the dock, and turning would throw away the facing its
+        -- recovery just measured (ore_turtle's boot recovery measures position and facing before anything moves).
+        logWarn(string.format("Boot did not end on my dock: at %d,%d,%d, dock %s -- RETURNING, not ready for work",
+            p.x, p.y, p.z,
+            _self.dock and string.format("bay %s row %s (%d,%d)", tostring(_self.dock.bay), tostring(_self.dock.row),
+                _self.dock.x, _self.dock.z) or "none"))
+        return false
+    end
     _self.status = proto.STATUS.IDLE
-    _self.jobId  = nil
     -- Face toward taxiway so the turtle is oriented consistently at its dock on boot.
-    if _self.dock then move.face(W.dockFacing(_self.dock)) end
+    move.face(W.dockFacing(_self.dock))
     logInfo(string.format("Ready. Fuel:%d/%d  Pos:%d,%d,%d  Dock:%s",
         fuel.level(), fuel.max(),
         _self.pos.x, _self.pos.y, _self.pos.z,
-        _self.dock and ("bay ".. _self.dock.bay .." row ".. _self.dock.row) or "none"))
+        ("bay ".. _self.dock.bay .." row ".. _self.dock.row)))
+    return true
 end
 
 -- ─── Main Event Loop ─────────────────────────────────────────────────────────
@@ -5710,7 +5772,11 @@ function base.run(jobHandler)
                 logInfo("RECALL while already on my way home -- carrying on")
             else
                 -- Idle turtle: navigate directly.
-                local insideBuilding = base.isInsideBuilding(_self.pos)
+                -- THE SAME HALF-SPACE BUG LIVED HERE, and it made the sky branch below unreachable for exactly the
+                -- turtles it was written for: a recall to a turtle at y 200 over the footprint matched
+                -- "insideBuilding" first and took the internal taxiway into the base roof, so `_self.pos.y >= 100`
+                -- could only ever fire for a turtle outside the footprint.
+                local insideBuilding = base.isHomeOnFloor(_self.pos)
                 if insideBuilding then
                     base.returnToDockInternal()
                 elseif _self.pos.y >= 100 then

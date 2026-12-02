@@ -46,6 +46,38 @@ class GameTime(unittest.TestCase):
         self.assertIn("nothing", str(cm.exception))
 
 
+class ReportWithTheServerDown(unittest.TestCase):
+    """W1, 2026-12-01: write_report called ctx.game_seconds() unconditionally, and a server that did not answer at the end
+    (a scenario that kills it on purpose) raised there, so the run wrote NO report and its notes were lost. The end game time
+    now comes from the last tick sample when the server cannot say, and the report says so."""
+
+    def test_a_dead_server_gives_the_last_sample_and_a_note(self):
+        scenario.time.sleep = lambda s: None
+        c = ctx_with(FakeRaw([RuntimeError("rcon refused")] * 8))
+        c.g0, c.samples, c.notes = 1000, [(0.0, 1000 + 20 * 300, None, 20)], []
+        secs, note = scenario.final_game_seconds(c)
+        self.assertEqual(secs, 300.0)
+        self.assertIn("TRUNCATED", note)
+
+    def test_a_failed_report_still_leaves_the_notes_on_disk(self):
+        import json, shutil, tempfile
+        d = tempfile.mkdtemp()
+        try:
+            c = scenario.Ctx.__new__(scenario.Ctx)
+            c.run, c.checks, c.notes, c.interventions = d, [{"ok": True, "what": "staged"}], ["a reading"], []
+            scenario.emergency_report(c, None, RuntimeError("boom"))
+            saved = json.load(open(os.path.join(d, "report_emergency.json"), encoding="utf8"))
+            self.assertEqual(saved["notes"], ["a reading"])
+            self.assertIn("boom", saved["why"])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_a_live_server_is_asked(self):
+        c = ctx_with(FakeRaw(["The time is 7000"]))
+        c.g0, c.samples, c.notes = 1000, [], []
+        self.assertEqual(scenario.final_game_seconds(c), (300.0, None))
+
+
 class DispatchSpacing(unittest.TestCase):
     """central_server drops a bridge command whose (bridge ms stamp, type) it has seen: 126 HOLD_TURTLEs posted back to back
     lost 29 as 'duplicate ignored' (shakeout-fleet-d, 2026-11-12). No two posts may reach the bridge in one millisecond."""
@@ -132,6 +164,81 @@ class ConsoleCommandsAreInterventions(unittest.TestCase):
         c.control.command("fill 0 0 0 1 1 1 air")
         c.control.command("forceload add 5 5")
         self.assertEqual([i["args"][0] for i in c.interventions], ["'fill 0 0 0 1 1 1 air'", "'forceload add 5 5'"])
+
+
+class DeadControl:
+    """A Control whose rcon is gone, as it is between server_crash() and the restart. Its command() raises, which is what
+    makes ctx.gametime() give up, and it records the verbs it is asked for so a test can see whether they RAN."""
+
+    def __init__(self):
+        self.ran = []
+        self._rcon = None
+
+    def command(self, text):
+        raise OSError("rcon refused: the server is dead")
+
+    def restart_after_crash(self):
+        self.ran.append("restart_after_crash")
+        return {"server": 4242}
+
+
+def dead_server_ctx():
+    c = scenario.Ctx.__new__(scenario.Ctx)
+    c.interventions = []
+    c.g0 = 1000                      # a clock that STARTED, so game_seconds() really asks the server
+    c._c = DeadControl()
+    c._raw = c._c
+    c.control = scenario.Interventions(c, c._c)
+    return c
+
+
+class AVerbTakenWhileTheServerIsDown(unittest.TestCase):
+    """W1, 2026-12-01. Interventions.wrapper stamped every record with ctx.game_seconds() while BUILDING the dict, so a
+    verb called with the server dead sent that read to a dead server, retried 8 times at 3 s and raised -- and because
+    the stamp was evaluated first, the record was never appended and THE VERB NEVER RAN.
+
+    restart_after_crash is the verb whose entire purpose is to be called then, so it was unreachable from every scenario.
+    Three slots of w1_flight_kill_ticket failed to restart (w1-flight-kill-crash, -crash-b, -crash-c), each leaving one
+    Starting/Done pair in logs/latest.log, no java process and a pids.json naming the killed pid. Only crash-c's error
+    points at this stamp: in the first two, write_report crashed on the same dead clock and REPLACED the scenario's own
+    error, so no report was written and the restart's failure was silent. c8af07e fixed that masking and crash-c then
+    named the real cause.
+
+    It survived because prove_verbs.py exercises server_crash/restart_after_crash on a RAW Control, never on the wrapper
+    that every scenario gets. The verb was genuinely proven and still unusable: a proof that bypasses the only path
+    callers take says nothing about reachability. These tests go through the wrapper for that reason."""
+
+    def setUp(self):
+        self._sleep = scenario.time.sleep
+        scenario.time.sleep = lambda s: None       # or gametime's 8 retries cost 24 real seconds
+
+    def tearDown(self):
+        scenario.time.sleep = self._sleep
+
+    def test_the_verb_still_runs(self):
+        c = dead_server_ctx()
+        self.assertEqual(c.control.restart_after_crash(), {"server": 4242})
+        self.assertEqual(c._c.ran, ["restart_after_crash"], "the restart must actually reach the Control")
+
+    def test_and_is_still_recorded_with_an_unknown_clock(self):
+        c = dead_server_ctx()
+        c.control.restart_after_crash()
+        self.assertEqual([i["verb"] for i in c.interventions], ["restart_after_crash"],
+                         "losing the RECORD lets a report claim the fleet was left alone when it was not")
+        self.assertIsNone(c.interventions[0]["game_seconds"])
+
+    def test_the_report_says_the_clock_was_unreadable_rather_than_crashing_on_it(self):
+        c = dead_server_ctx()
+        c.control.restart_after_crash()
+        self.assertEqual(scenario.intervention_line(c.interventions[0]), "game ? s: restart_after_crash()")
+
+    def test_a_live_server_is_still_stamped_with_a_number(self):
+        """The fix must not turn every stamp into None -- then the '?' could never fail and would say nothing."""
+        c = dead_server_ctx()
+        c._raw = FakeRaw(["The time is %d" % (1000 + 20 * 42)])
+        c.control.restart_after_crash()
+        self.assertEqual(c.interventions[0]["game_seconds"], 42.0)
+        self.assertEqual(scenario.intervention_line(c.interventions[0]), "game 42 s: restart_after_crash()")
 
 
 if __name__ == "__main__":

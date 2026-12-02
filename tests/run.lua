@@ -16,6 +16,7 @@ local files = {
     "tests.test_bypass_geofence",
     "tests.test_dig_room",
     "tests.test_shaft_sidestep",
+    "tests.test_sky_boot_over_base",
     "tests.test_inbox",
     "tests.test_loader_state",
     "tests.test_ledger",

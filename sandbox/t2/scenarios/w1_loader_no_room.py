@@ -33,6 +33,8 @@ INCONCLUSIVE instead of passing. A pass here must mean the guard fired, not that
 1x. The pack is staged while the miner is DOCKED, where its position is stable: set_slot needs several commands and a turtle in
 flight moves between them, which is the trap that kept the slot-14 card's second gate on its unit test.
 """
+import re
+
 NAME = "w1_loader_no_room"
 
 ZONE = {"x1": 1920, "z1": -2624, "x2": 1920, "z2": -2624, "minerCount": 1}
@@ -41,7 +43,11 @@ ZONE = {"x1": 1920, "z1": -2624, "x2": 1920, "z2": -2624, "minerCount": 1}
 # NBT 0 geo scanner = Lua 1, NBT 14/15 the two ender chests = Lua 15/16). Filling the payload is enough: the hardware slots
 # are already occupied, so with these nine full there is nothing free anywhere.
 MINE_LUA_FIRST, MINE_LUA_LAST = 5, 13
-FILL_ITEM = "enderstorage:ender_chest"
+# NON-STACKABLE. An ender chest IS hardware so the dump keeps it, but ender
+# chests STACK: nine slots holding one each collapse into one the moment
+# anything transfers them, giving a pack that is full at dispatch and not
+# full at the dig. Tools do not stack and the pickaxe is hardware.
+FILL_ITEM = "minecraft:diamond_pickaxe"
 
 REFUSED = "no_room_for_loader"
 # 1.9.168 guards the SCANNER pickup the same way, and with an all-hardware pack
@@ -63,35 +69,46 @@ def steps(ctx):
     ctx.wait_registered(14, 300)
     c = ctx.control
 
-    # Pick a docked miner and remember which, so every later check is about that node and not any miner's unrelated trouble.
-    miners = sorted(int(n.replace("node_", "")) for n, t in (ctx.state().get("turtles") or {}).items()
-                    if isinstance(t, dict) and (t.get("role") or "").upper() == "MINER" and n.replace("node_", "").isdigit())
+    # EVERY MINER, not one. The scanner scenario staged a single miner twice and
+    # the dispatcher picked a different one both times -- node_183 in run a,
+    # node_178 in run b, the latter having registered 8.5 minutes after the
+    # roster snapshot was taken. Which node the dispatcher picks is its business,
+    # so the scenario covers all of them, and re-reads the roster for late
+    # joiners immediately before the order goes out.
+    def miner_ids():
+        return sorted(int(n.replace("node_", "")) for n, t in (ctx.state().get("turtles") or {}).items()
+                      if isinstance(t, dict) and (t.get("role") or "").upper() == "MINER"
+                      and n.replace("node_", "").isdigit())
+
+    def stage(cid):
+        got_here = 0
+        for lua in range(MINE_LUA_FIRST, MINE_LUA_LAST + 1):
+            try:
+                if FILL_ITEM.split(":")[-1] in str(c.set_slot(cid, lua - 1, FILL_ITEM, 1)):
+                    got_here += 1
+            except Exception as e:  # noqa: BLE001 - a refused write is a finding, not a crash
+                ctx.note("node_%d slot %d (NBT %d) refused: %s" % (cid, lua, lua - 1, e))
+        ctx.note("node_%d: %d of %d payload slots staged" % (cid, got_here, per))
+        return got_here
+
+    per = MINE_LUA_LAST - MINE_LUA_FIRST + 1
+    miners = miner_ids()
     ctx.expect(bool(miners), "found miners to stage (%s)" % miners)
     if not miners:
         return
-    cid = miners[0]
-    node = "node_%d" % cid
-    ctx.note("staging %s; miners present: %s" % (node, miners))
-
-    # ---- STAGE, AND VERIFY IT TOOK. An unverified staging is how run w1-skip-c measured nothing at all. ----
-    staged = 0
-    for lua in range(MINE_LUA_FIRST, MINE_LUA_LAST + 1):
-        try:
-            got = c.set_slot(cid, lua - 1, FILL_ITEM, 1)
-        except Exception as e:  # noqa: BLE001 - a refused write is a finding, not a crash
-            ctx.note("slot %d (NBT %d) refused: %s" % (lua, lua - 1, e))
-            continue
-        if FILL_ITEM.split(":")[-1] in str(got):
-            staged += 1
-        else:
-            ctx.note("slot %d (NBT %d) read back as %s" % (lua, lua - 1, got))
-    ctx.note("payload slots staged: %d of %d" % (staged, MINE_LUA_LAST - MINE_LUA_FIRST + 1))
-    ctx.expect(staged == MINE_LUA_LAST - MINE_LUA_FIRST + 1,
-               "every mining slot of %s holds an unbankable hardware item before the job (%d of %d, read back from the "
-               "world) -- with the pack not actually full the guard cannot fire and this run would prove nothing"
-               % (node, staged, MINE_LUA_LAST - MINE_LUA_FIRST + 1))
-    if staged == 0:
+    fully = [cid for cid in miners if stage(cid) == per]
+    ctx.expect(len(fully) == len(miners),
+               "EVERY miner's mining slots hold an unbankable, NON-STACKABLE hardware item before the job (%d of %d "
+               "miners fully staged: %s) -- whichever miner the dispatcher picks must be a staged one, or the pack is "
+               "not full at the dig and this run proves nothing" % (len(fully), len(miners), fully))
+    if not fully:
         return
+
+    for cid in [x for x in miner_ids() if x not in fully]:
+        ctx.note("LATE JOINER node_%d registered after the first staging pass" % cid)
+        if stage(cid) == per:
+            fully.append(cid)
+    ctx.note("staged in full before dispatch: %s" % sorted(fully))
 
     base = {k: len(ctx.log_lines(k)) for k in (REFUSED, LOST, PLACED, RETRIEVING)}
     before_ids = {int(l.get("computer")) for l in c.chunk_loaders()}
@@ -99,10 +116,21 @@ def steps(ctx):
 
     # ---- ANCHOR: it must get as far as having a loader in the world to retrieve. ----
     placed = ctx.wait_until(lambda: len(ctx.log_lines(PLACED)) > base[PLACED], 2 * 3600)
-    ctx.expect(bool(placed),
-               "a miner placed its chunk loader (%d new PLACING_LOADER lines) -- without a loader standing there is no "
-               "retrieval dig and nothing below is about this card"
-               % (len(ctx.log_lines(PLACED)) - base[PLACED]))
+    rows = ctx.log_lines(PLACED)[base[PLACED]:]
+    # TIED TO A STAGED MINER, by the same lesson the scanner scenario learned
+    # twice: "a miner did X" is satisfied by a miner with a normal pack, and a
+    # node arriving AFTER the dispatch is still unstaged. node_178#39 carries a
+    # sequence number, so match the digits after node_ rather than splitting.
+    who = set()
+    for l in rows:
+        for m in re.finditer(r"node_(\d+)", l):
+            who.add(int(m.group(1)))
+    ctx.note("miners that placed a loader: %s" % sorted(who))
+    ctx.expect(bool(placed) and bool(who & set(fully)),
+               "a STAGED miner placed its chunk loader (%d new PLACING_LOADER lines, from %s; staged: %s) -- without a "
+               "loader standing there is no retrieval dig, and a placement by an unstaged miner says nothing about a "
+               "guard that only fires on a full pack"
+               % (len(rows), sorted(who), sorted(fully)))
     if not placed:
         ctx.note("INCONCLUSIVE: never placed a loader, so the guard was never reached")
         return

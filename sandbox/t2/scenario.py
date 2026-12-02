@@ -113,6 +113,33 @@ class Interventions:
     def __init__(self, ctx, control):
         self._ctx, self._c = ctx, control
 
+    def _stamp(self):
+        """The game clock for an intervention record, or None when the server cannot answer.
+
+        A VERB TAKEN WHILE THE SERVER IS DOWN CANNOT BE STAMPED, and restart_after_crash is the one whose whole purpose
+        is to be called then. Until this existed, `wrapper` built the record by calling game_seconds() first, so that
+        call went to a dead server, retried 8 times at 3 s and raised `no game time from the server` -- and because the
+        stamp is evaluated while building the dict, the record was never even appended. The restart therefore never ran.
+
+        Three slots of w1_flight_kill_ticket (w1-flight-kill-crash, -crash-b, -crash-c) failed to restart, and each left
+        the same signature: ONE "Starting minecraft server"/"Done" pair in logs/latest.log, no java process, and a
+        pids.json still naming the killed pid. Being precise about which of them points HERE, because the first two do
+        not: their tracebacks are in write_report, which called ctx.game_seconds() unconditionally and so crashed on the
+        same dead clock, replacing the scenario's own error and writing no report at all. The restart had already failed
+        in both, silently. c8af07e fixed that masking, and crash-c is the first run where the real error surfaced and
+        could be attributed to this stamp.
+
+        It survived because prove_verbs.py exercises server_crash/restart_after_crash on a RAW Control: the pair is
+        genuinely proven, and was still unusable from any scenario, which all get this wrapper. A proof that bypasses
+        the only path callers take proves the verb and not its reachability.
+
+        Losing the TIMESTAMP of an intervention costs a reader one column. Losing the RECORD of it means the report
+        claims the fleet was left alone when it was not, so the record is what must survive."""
+        try:
+            return self._ctx.game_seconds()
+        except Exception:                                        # noqa: BLE001 - a dead server is the expected case here
+            return None
+
     def __getattr__(self, name):
         attr = getattr(self._c, name)
         if not callable(attr) or name in READ_ONLY or name.startswith("_"):
@@ -121,13 +148,13 @@ class Interventions:
             def command_wrapper(text, *args, **kwargs):
                 if world_changing_command(text):
                     self._ctx.interventions.append({"verb": "command", "args": [repr(text)] + [repr(a) for a in args],
-                                                    "kwargs": {k: repr(v) for k, v in kwargs.items()}, "game_seconds": self._ctx.game_seconds()})
+                                                    "kwargs": {k: repr(v) for k, v in kwargs.items()}, "game_seconds": self._stamp()})
                 return attr(text, *args, **kwargs)
             return command_wrapper
 
         def wrapper(*args, **kwargs):
             self._ctx.interventions.append({"verb": name, "args": [repr(a) for a in args], "kwargs": {k: repr(v) for k, v in kwargs.items()},
-                                            "game_seconds": self._ctx.game_seconds()})
+                                            "game_seconds": self._stamp()})
             return attr(*args, **kwargs)
         return wrapper
 
@@ -393,10 +420,48 @@ def forge_version(run):
         return "unknown"
 
 
+def intervention_line(i):
+    """One INTERVENTIONS row. `game ? s` is a reading in its own right, not a gap: the clock could not be read because the
+    server was DOWN when this verb was taken, which is true of every verb whose job is to bring it back."""
+    return "game %s s: %s(%s)" % ("?" if i["game_seconds"] is None else "%.0f" % i["game_seconds"], i["verb"],
+                                  ", ".join(i["args"] + ["%s=%s" % kv for kv in i["kwargs"].items()]))
+
+
+def final_game_seconds(ctx):
+    """(game seconds since the start, a note or None). NEVER RAISES (W1, 2026-12-01): a server that does not answer at the end
+    -- a scenario that kills it on purpose, or one that never came back -- made write_report raise, and the run wrote no
+    report and lost its notes. Then the last tick sample stands in, and the note says so."""
+    try:
+        return ctx.game_seconds(), None
+    except Exception as ex:  # noqa: BLE001
+        s = getattr(ctx, "samples", None) or []
+        g0 = getattr(ctx, "g0", None)
+        if s and g0 is not None:
+            secs = round((s[-1][1] - g0) / 20, 1)
+            return secs, ("TRUNCATED: the server did not answer at the end (%s); game time is the last tick sample's, %.0f s"
+                          % (ex, secs))
+        return 0, "TRUNCATED: the server did not answer at the end (%s) and no tick sample was taken: game time unknown" % ex
+
+
+def emergency_report(ctx, error, why):
+    """report_emergency.json: what the run knew when write_report itself failed -- its checks, notes and interventions -- so
+    a scenario that kills the server on purpose never ends with nothing on disk. Never raises."""
+    try:
+        with open(os.path.join(ctx.run, "report_emergency.json"), "w", encoding="utf8") as f:
+            json.dump({"why": "write_report failed: %s: %s" % (type(why).__name__, why), "error": error,
+                       "checks": getattr(ctx, "checks", None), "notes": getattr(ctx, "notes", None),
+                       "interventions": getattr(ctx, "interventions", None)}, f, indent=1, default=repr)
+        print("REPORT FAILED (%s: %s): checks and notes saved in report_emergency.json" % (type(why).__name__, why))
+    except Exception as ex:  # noqa: BLE001
+        print("REPORT FAILED and so did the emergency copy: %s / %s" % (why, ex))
+
+
 def write_report(ctx, scenario, pin, error, since_iso, tools, started_wall):
     summary = job_summary(ctx)
     seconds = time.time() - ctx.t0_real
-    game_total = ctx.game_seconds()
+    game_total, gnote = final_game_seconds(ctx)
+    if gnote:
+        ctx.notes.append(gnote)
     mean_speed = round(game_total / seconds, 2) if seconds else None
     src = open(os.path.join(ctx.run, "bridge", "BRIDGE_SOURCE.txt")).read().strip().replace("\n", "; ")
     rep = {"scenario": scenario.NAME, "run": ctx.run, "started": started_wall, "pinned_commit": pin, "forge": forge_version(ctx.run), "control_mod": getattr(ctx, "t2", None), "bridge_source": src,
@@ -445,7 +510,7 @@ def write_report(ctx, scenario, pin, error, since_iso, tools, started_wall):
     if ctx.interventions:
         o += ["Verbs that changed the world or a computer during the run. A report with interventions is not evidence the fleet works unaided "
               "unless the intervention is the test.", ""]
-        o += ["- game %.0f s: %s(%s)" % (i["game_seconds"], i["verb"], ", ".join(i["args"] + ["%s=%s" % kv for kv in i["kwargs"].items()])) for i in ctx.interventions]
+        o += ["- " + intervention_line(i) for i in ctx.interventions]
     else:
         o.append("None. Nobody reached into the run.")
     o += ["", "## Jobs and ore", "", "- Sector lines logged as done: %d" % summary["sector_done_lines"],
@@ -520,7 +585,10 @@ def main():
         ctx.t2 = t2_summary(ctx)
     except Exception as e:  # noqa: BLE001 - the report must still be written
         ctx.t2 = {"error": str(e)}
-    write_report(ctx, scenario, pin, error, since_iso, tools, started)
+    try:
+        write_report(ctx, scenario, pin, error, since_iso, tools, started)
+    except Exception as e:  # noqa: BLE001 - W1, 2026-12-01: a report that cannot be written must not lose the notes, nor the stop
+        emergency_report(ctx, error, e)
     if "--keep-running" not in args:
         runmod.stop(run_id)
     # A scenario's own work for after the game server is stopped (the shakeout report reads a day of logs: not while the
