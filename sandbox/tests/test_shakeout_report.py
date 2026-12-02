@@ -697,6 +697,30 @@ class DuplicateIdIsCountedApart(unittest.TestCase):
             shutil.rmtree(run, ignore_errors=True)
 
 
+class RescuesAreCounted(unittest.TestCase):
+    """The fleet rescue (W3, w3-rescue c39648b; the user's ruling 2026-12-01): a turtle stranded by an unsaved kill is woken by
+    a support sent to it. Each run reports how many were stranded, rescued and failed; a failed rescue is NEEDS HANDS
+    rescue_failed (already a decommissioned verdict when it never clears)."""
+
+    LINES = [
+        (10 * MIN, "server", "WARN", "STRANDED: node_11 silent 240s at 243,200,-2813 (chunk 15,-176) -- a rescue is on its way"),
+        (10 * MIN + 1000, "server", "INFO", "Rescue job_0002 -> node_52 for node_11 (by sky at y 200, towards 392,-2840)"),
+        (14 * MIN, "server", "INFO", "node_11 heard again -- rescuer node_52 told it is done (job_0002)"),
+        (20 * MIN, "server", "WARN", "STRANDED: node_30 silent 130s at 552,210,-2425 (chunk 34,-152) -- a rescue is in line"),
+        (40 * MIN, "server", "ERROR", "NEEDS HANDS: node_30 — rescue_failed: node_30 not heard at 552,210,-2425"),
+    ]
+
+    def test_stranded_rescued_and_failed_are_counted(self):
+        run = make_run(hours=1, extra_lines=self.LINES)
+        try:
+            rep = report.build_report(run)
+            self.assertEqual(rep["rescues"], {"stranded": 2, "rescued": 1, "failed": 1})
+            with open(report.write_report(run), encoding="utf8") as f:
+                self.assertIn("Rescues: 2 turtle(s) stranded, 1 rescued, 1 failed", f.read())
+        finally:
+            shutil.rmtree(run, ignore_errors=True)
+
+
 class ControlRunMustFail(unittest.TestCase):
     @unittest.skipUnless(os.path.exists(os.path.join(CONTROL, "state.json")), "the control run folder is not on this machine")
     def test_control_run_jams_and_sticks(self):
