@@ -73,6 +73,7 @@ proto.MSG = {
     JOB_COMPLETE_ACK = "JOB_COMPLETE_ACK",
     PARK           = "PARK",            -- server → turtle: another turtle shares your id -- stay where you are (duplicate_id)
     ATC_BAN        = "ATC_BAN",         -- server → ATC: drop this id's bookings and refuse it new ones (duplicate_id)
+    RESCUE_DONE    = "RESCUE_DONE",     -- server -> rescuer: every turtle it came for is heard again -- go home
     UNPARK         = "UNPARK",          -- server → turtle: the duplicate is seen to (its hold released) -- move again
     ATC_UNBAN      = "ATC_UNBAN",       -- server → ATC: take this id again (its duplicate_id hold released)   -- server → turtle: your JOB_COMPLETE for this job is here (stop repeating it)
 
@@ -187,6 +188,7 @@ proto.JOB = {
     SUPPORT_FOLLOW = "SUPPORT_FOLLOW",  -- follow a partner turtle to keep it chunk loaded
     PATROL         = "PATROL",          -- chunk-load a static region
     MINE           = "MINE",            -- scan sectors and mine ore veins
+    RESCUE         = "RESCUE",          -- a support wakes turtles stranded by an unsaved kill (chunk loading)
 }
 
 -- ─── Turtle Status ───────────────────────────────────────────────────────────
