@@ -40,7 +40,9 @@ THE RULES (spec section 2, the spec owner's table):
   gone            no heartbeat (lastSeen, or a log line of its own) for more than GONE_MS (30 real minutes), counted the same
                   way. Gone at the end is decommissioned; gone and back by itself is a recovered finding.
   decommissioned  stuck at the end of the run; or NEEDS HANDS raised and never cleared; or gone at the end.
-  lost            decommissioned and not a turtle at its last reported position (final.json); unknown is said, not guessed.
+  lost            decommissioned and not a turtle at its last reported position (final.json); unknown is said, not guessed. Once
+                  the saved world is scanned (losses.py): in no saved chunk, and not last heard at an unsaved crash.
+  deleted, asleep the game's doing at an unsaved crash, counted apart (losses.py says the rules and the bar).
   expected hands  a turtle a remove_item fault took an item from, that asked for hands after it (NEEDS HANDS) and never got
                   them: counted apart from decommissioned (spec 5). One that never asked is decommissioned.
   JAM             at least JAM_COUNT (3) turtles stuck at once inside world.BASE_AREAS; cleared when fewer than 3 remain.
@@ -64,7 +66,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
 if T2 not in sys.path:
     sys.path.insert(0, T2)
-from shakeout import feeder, world  # noqa: E402
+from shakeout import feeder, losses, world  # noqa: E402
 
 MIN = 60000
 HOUR = 60 * MIN
@@ -91,7 +93,8 @@ ONE_TURTLE_FAULTS = ("turtle_reboot", "remove_item", "put_back_turned", "low_fue
 # so faults.jsonl never has an end line: the window is start + dur_ms. Until 2026-11-14 such a window ran to the run's end, and
 # in shakeout-side-a the first radio burst (minute 40 of 180) excused every turtle's stuck time for the rest of the run.
 SELF_ENDING = ("radio_loss", "radio_latency", "rs_stall", "rs_offline", "chunk_unload")
-VERDICTS = ("ok", "stuck_recovered", "decommissioned", "lost", "expected_hands", "duplicate_id")
+VERDICTS = ("ok", "stuck_recovered", "decommissioned", "lost", "expected_hands", "duplicate_id", "deleted", "asleep")
+CRASH_VERDICTS = ("deleted", "asleep")      # the game's doing at an unsaved crash (losses.py; the ruling of 2026-12-02)
 # A hard kill can leave a moving turtle in both chunks it was crossing (T2 payload-h's node_397, 2026-11-24): two computers, one id.
 # The server parks both and asks for hands (W3's duplicate_id). The world made it, not the code: counted apart, and listed.
 DUPLICATE_RX = re.compile(r"^duplicate_id\b")
@@ -306,6 +309,33 @@ BURST_FAULTS = ("restart_burst5",)
 PLAYER_FAULT = "player_dup_fix"
 
 
+def _begin_done(begin, t0_local):
+    """When a begin line was written, on the run's clock (its wall_ms repeats the start's), or None."""
+    try:
+        return int(time.mktime(time.strptime(begin["time"], "%Y-%m-%dT%H:%M:%S")) * 1000 - t0_local)
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+def crashes_from(schedule, fault_lines):
+    """[{"id", "begin", "done"}]: every unsaved kill of the game server that ran, in time order (losses.py)."""
+    t0_local = _t0_from_faults([r for r in fault_lines or [] if r.get("phase") == "start"])
+    out = []
+    for e in schedule or []:
+        if e.get("fault") not in BURST_FAULTS and not (e.get("fault") == "world_restart" and
+                                                       (e.get("args") or {}).get("kind") == "crash"):
+            continue
+        ls = [r for r in fault_lines or [] if r.get("id") == e.get("id")]
+        start = next((r for r in ls if r.get("phase") == "start"), None)
+        if start is None:
+            continue
+        begin = next((r for r in ls if r.get("phase") in ("begin", "fail")), None)
+        done = _begin_done(begin, t0_local) if begin and t0_local is not None else None
+        b = int(start["wall_ms"])
+        out.append({"id": e.get("id"), "begin": b, "done": max(b, done) if done is not None else b})
+    return sorted(out, key=lambda c: c["begin"])
+
+
 def windows_from(schedule, fault_lines=None, end_ms=None):
     """Fault windows {id, fault, begin, end, targets (None: everyone, or a set of node ids), area, planned}. `schedule` is either
     windows already (each with "begin") or schedule.json entries. Without fault_lines the windows are the PLANNED ones (t_ms to
@@ -359,12 +389,10 @@ def windows_from(schedule, fault_lines=None, end_ms=None):
         # end, was judged ok. Its begin line is written when the last restart is done: its `time` says when (its wall_ms repeats
         # the start's), so the window ends one restart's quiet after that.
         if f in BURST_FAULTS and t0_local is not None and begin.get("time"):
-            try:
-                done = int(time.mktime(time.strptime(begin["time"], "%Y-%m-%dT%H:%M:%S")) * 1000 - t0_local)
-                count = int((e.get("args") or {}).get("count") or 1)
+            done = _begin_done(begin, t0_local)
+            count = int((e.get("args") or {}).get("count") or 1)
+            if done is not None:
                 quiet_end = max(int(start["wall_ms"]), done) + _quiet(e) // max(count, 1)
-            except (ValueError, TypeError):
-                pass
         out.append({"id": e.get("id"), "fault": f, "begin": int(start["wall_ms"]),
                     "end": max(stop, quiet_end), "targets": targets,
                     "area": area, "planned": False})
@@ -602,7 +630,10 @@ def findings(timelines, windows, end_ms):
     """Every turtle analysed: {"all": {id: analysis}, "turtles": [the ones not ok], "counts": {verdict: n}, "jams", "jam_evidence",
     "stuck_ever"}."""
     windows = windows_from(windows) if windows else []
-    al = {tid: analyse(tl, windows, end_ms) for tid, tl in timelines.items() if not is_loader(tid, tl)}
+    # a turtle a crash deleted or put to sleep is judged up to that crash ("cut"): what it did not do after it is no finding
+    al = {tid: analyse(dict(tl, samples=[s for s in tl["samples"] if s["t"] <= tl["cut"]]) if tl.get("cut") is not None else tl,
+                       windows, tl["cut"] if tl.get("cut") is not None else end_ms)
+          for tid, tl in timelines.items() if not is_loader(tid, tl)}
     loaders = sorted((tid for tid, tl in timelines.items() if is_loader(tid, tl)), key=_node_key)
     counts = {v: 0 for v in VERDICTS}
     for a in al.values():
@@ -724,6 +755,8 @@ PARTNER_RX = (
     ("absent_requeue", re.compile(r"Absent-turtle job job_\d+: (node_\d+) not online for")),
     ("turtle_timeout", re.compile(r"Job job_\d+ back to queue \(from (node_\d+): turtle_timeout\)")),
 )
+JOB_TAKEN = ("absent_requeue", "turtle_timeout")
+JOB_BACK_RX = re.compile(r"^Job (job_\d+) back to queue \(from (node_\d+): ")
 
 
 # atc_wait (turtle_base.lua at 28e2a29): the ATC would not let a turtle measure its facing for a minute. Hands do not help, so it is not
@@ -794,9 +827,10 @@ def stale_holds(lines, snapshots):
     return [{k: v for k, v in r.items() if k != "n"} for r in out]
 
 
-def timer_clears(lines):
-    """([{"t", "node", "kind", "line"}], evidence): every wait a last-line timer ended, in run time order."""
-    out, dead, dead_partners, last_heard, job_seen = [], 0, 0, {}, {}
+def timer_clears(lines, silenced=None):
+    """([{"t", "node", "kind", "line"}], evidence): every wait a last-line timer ended, in run time order. silenced(node, t):
+    whether a crash had silenced that turtle by t -- a job taken from it then is the accepted way (the ruling of 2026-12-02)."""
+    out, dead, dead_partners, last_heard, job_seen, crash_silenced = [], 0, 0, {}, {}, 0
     for l in lines:
         m = NODE_RX.match(l["src"])
         if m:
@@ -819,7 +853,9 @@ def timer_clears(lines):
             if hit:
                 kind, m = hit
                 partner = m.group(1)
-                if partner is None or last_heard.get(partner, -1) > l["rt"]:
+                if kind in JOB_TAKEN and silenced and silenced(partner, l["rt"]):
+                    crash_silenced += 1
+                elif partner is None or last_heard.get(partner, -1) > l["rt"]:
                     out.append({"t": l["rt"], "node": partner or (l["src"] if NODE_RX.match(l["src"]) else None),
                                 "kind": kind, "line": l["raw"]})
                 else:
@@ -831,7 +867,7 @@ def timer_clears(lines):
                     out.append({"t": l["rt"], "node": m.group(1), "kind": "atc_sweep_live", "line": l["raw"]})
                 else:
                     dead += 1
-    return out, {"lines_scanned": len(lines), "dead_sweeps": dead, "dead_partners": dead_partners}
+    return out, {"lines_scanned": len(lines), "dead_sweeps": dead, "dead_partners": dead_partners, "crash_silenced": crash_silenced}
 
 
 def _t0_from_faults(fault_lines):
@@ -1064,6 +1100,63 @@ def jobs_done(lines):
     return done
 
 
+SECTOR_GIVEN_RX = re.compile(r"^Assigned sector \(-?\d+,-?\d+\) \[\w+\] to (node_\d+) \[(job_\d+)\]")
+RESTORED_RX = re.compile(r"^Restored job (job_\d+) \[\w+\] assignedTo=(node_\d+)")
+
+
+def job_events(lines):
+    """[(t, "given" | "back" | "done" | "failed", job, node or None)] by the server's lines: who held which job. A support holds
+    the delivery it is sent out with (the first job of its dispatch line)."""
+    out, main_of = [], {}
+    for l in lines:
+        if l["src"] != "server":
+            continue
+        msg, t = l["msg"], l["rt"]
+        pairs = DISPATCH_ANY_RX.findall(msg)
+        if pairs:
+            main_of.update({job: pairs[0][0] for job, _ in pairs})
+            out += [(t, "given", pairs[0][0], node) for _, node in pairs]
+            continue
+        m = ACCEPT_RX.match(msg) or next((g for g in (rx.match(msg) for rx in GIVEN_RXS) if g), None)
+        if m:
+            out.append((t, "given", main_of.get(m.group(1), m.group(1)), m.group(2)))
+            continue
+        m = RELINK_RX.match(msg) or SECTOR_GIVEN_RX.match(msg)
+        if m:
+            out.append((t, "given", main_of.get(m.group(2), m.group(2)), m.group(1)))
+            continue
+        m = RESTORED_RX.match(msg)
+        if m:
+            out.append((t, "given", main_of.get(m.group(1), m.group(1)), m.group(2)))
+            continue
+        m = JOB_BACK_RX.match(msg)
+        if m:
+            out.append((t, "back", m.group(1), m.group(2)))
+            continue
+        m = JOB_DONE_RX.match(msg) or ZONE_DONE_RX.match(msg)
+        if m:
+            out.append((t, "done", m.group(1), None))
+            continue
+        m = JOB_FAIL_RX.match(msg)
+        if m:
+            out.append((t, "failed" if m.group(1) else "back", m.group(1) or m.group(2), None))
+    return out
+
+
+def run_losses(R, W, tls, fd):
+    """losses.judge for a run folder (the saved world is <run>/world, read after the server has stopped)."""
+    mine = {t: tl for t, tl in tls.items() if not is_loader(t, tl)}
+    crashes = crashes_from(R["entries"], R["fault_lines"])
+    deaf = [w for w in W if w["fault"] in losses.DEAF_FAULTS]
+    world_dir = os.path.join(R["dir"], "world")
+    scan = None
+    if R["kind"] == "t2" and os.path.isdir(os.path.join(world_dir, "region")):
+        scan = losses.scan_world(world_dir, {losses.number(t) for t in mine})
+    gone = {a["id"] for a in fd["all"].values() if a["verdict"] in ("decommissioned", "lost") and
+            (a["gone"]["silent_ms"] or 0) > GONE_MS}
+    return losses.judge(mine, gone, crashes, deaf, job_events(R["lines"]), R["end"], scan), crashes, deaf
+
+
 def long_sites(R):
     lanes = {}
     for i, lane in enumerate(feeder.LONG_SITES):
@@ -1220,6 +1313,29 @@ def build_report(run_dir, expected=None):
     end = R["end"]
     tls = timelines(R)
     fd = findings(tls, W, end)
+    loss, crashes, deaf = run_losses(R, W, tls, fd)
+    for rec in loss["deleted"] + [r for r in loss["asleep"] if r["job_ok"]]:
+        tls[rec["id"]]["cut"] = rec["cut"]
+    if loss["deleted"] or loss["asleep"] or loss["deleted_elsewhere"]:
+        fd = findings(tls, W, end)
+        apart = {r["id"]: ("deleted", r) for r in loss["deleted"]}
+        apart.update({r["id"]: ("asleep", r) for r in loss["asleep"] if r["job_ok"]})
+        for tid, (verdict, rec) in apart.items():
+            a = fd["all"][tid]
+            a["verdict"] = verdict
+            a["gone"] = {"silent_ms": None, "since": rec["heard"]}
+            a["reasons"] = ["%s by the crash %s (last heard run %s); its job: %s" % (
+                verdict, rec["crash"], _hm(rec["heard"]), "%s, %s" % (rec["job"], rec["job_how"]) if rec["job"] else rec["job_how"])]
+        for rec in loss["asleep"]:
+            if not rec["job_ok"]:
+                fd["all"][rec["id"]]["reasons"].append("asleep after the crash %s and its job %s was not finished by another (%s)" % (
+                    rec["crash"], rec["job"], rec["job_how"]))
+        for rec in loss["deleted_elsewhere"]:
+            a = fd["all"][rec["id"]]
+            a["verdict"] = "lost"
+            a["reasons"].append("not in the saved world, and not last heard at a crash (last heard run %s)" % _hm(rec["heard"]))
+        fd["counts"] = {v: sum(1 for a in fd["all"].values() if a["verdict"] == v) for v in VERDICTS}
+        fd["turtles"] = [fd["all"][t] for t in sorted(fd["all"], key=_node_key) if fd["all"][t]["verdict"] != "ok"]
     by_node = _by_node(R["lines"])
     done = jobs_done(R["lines"])
     fstats, fevidence = fault_stats(R)
@@ -1308,7 +1424,8 @@ def build_report(run_dir, expected=None):
         else:
             cards.append({"title": "Storage headroom low outside a scheduled storage fault", "turtles": [], "why": [line],
                           "lines": [line], "seed": seed, "schedule": R["schedule_path"], "faults_near": [], "at": None})
-    tclears, tevidence = timer_clears(R["lines"])
+    tclears, tevidence = timer_clears(R["lines"], lambda node, t: node in tls and bool(
+        losses.crash_that_silenced(tls[node], crashes, deaf, t)))
     awaits = atc_waits(R["lines"])
     stale = stale_holds(R["lines"], R["snapshots"])
     if stale:
@@ -1340,9 +1457,9 @@ def build_report(run_dir, expected=None):
                           "why": [str(r.get("error"))[:200]], "lines": [], "seed": seed, "schedule": R["schedule_path"],
                           "faults_near": [], "at": r.get("wall_ms")})
 
-    stuck_end = sum(1 for a in fd["all"].values() if any(e["open"] for e in a["episodes"]))
+    stuck_end = sum(1 for a in fd["all"].values() if a["verdict"] not in CRASH_VERDICTS and any(e["open"] for e in a["episodes"]))
     gone_end = sum(1 for a in fd["all"].values() if (a["gone"]["silent_ms"] or 0) > GONE_MS)
-    hands_end = sum(1 for a in fd["all"].values() if a["needs_hands"] and a["verdict"] not in ("expected_hands", "duplicate_id"))
+    hands_end = sum(1 for a in fd["all"].values() if a["needs_hands"] and a["verdict"] not in ("expected_hands", "duplicate_id") + CRASH_VERDICTS)
     stranded, rescued, rescue_failed = set(), set(), set()
     for l in R["lines"]:
         for rx, into in ((RESCUE_STRANDED_RX, stranded), (RESCUE_DONE_RX, rescued), (RESCUE_FAILED_RX, rescue_failed)):
@@ -1451,7 +1568,7 @@ def build_report(run_dir, expected=None):
         "long_sites": [dict(s, jobs=sorted(s["jobs"])) for s in long_sites(R)] if R["kind"] == "t2" else None,
         "faults": fstats, "fault_evidence": fevidence, "housekeeping": hk, "hours": hours, "drift": drift,
         "log_gaps": [{"from": a, "to": b} for a, b in log_gaps], "snap_gaps": [{"from": a, "to": b} for a, b in snap_gaps],
-        "cards": cards, "expected": exp, "timer_clears": tclears, "timer_evidence": tevidence, "atc_waits": awaits, "stale_holds": stale, "gps_jumps": gps_jumps, "rescues": rescues,
+        "cards": cards, "expected": exp, "timer_clears": tclears, "timer_evidence": tevidence, "atc_waits": awaits, "stale_holds": stale, "gps_jumps": gps_jumps, "rescues": rescues, "losses": loss,
         "evidence": {"log_lines": len(R["lines"]), "unparsed_lines": R["unparsed"], "snapshots": len(R["snapshots"]),
                      "stale_snapshots": R["stale"], "turtles": len(fd["all"]), "loaders": fd["loaders"], "fault_lines": fevidence,
                      "windows": len(W)},
@@ -1465,6 +1582,17 @@ def build_report(run_dir, expected=None):
 
 def _cell(v):
     return TRUNCATED if v == TRUNCATED else ("" if v is None else str(v))
+
+
+def _loss_line(L):
+    if L["verdict"] == TRUNCATED:
+        return "- Losses, counted from the saved world: TRUNCATED (%s), so nothing is said about deleted turtles" % L["why"]
+    return ("- Losses, counted from the saved world: **%s** -- %d deleted by a crash (at most %d), **%d deleted at any other time**; "
+            "apart: %d asleep after a crash (%d with a job nobody finished), %d saved more than once (evidence: %d chunks read, %d not "
+            "readable; control: %d of %d turtles heard in the last %d min found; %d crash(es))" % (
+                L["verdict"], len(L["deleted"]), losses.DELETED_MAX, len(L["deleted_elsewhere"]), len(L["asleep"]),
+                sum(1 for r in L["asleep"] if not r["job_ok"]), len(L["copied"]), L["chunks"], L["unread"], L["control_found"],
+                L["control"], losses.LIVING_MS // MIN, len(L["crashes"])))
 
 
 def _render(rep):
@@ -1501,15 +1629,16 @@ def _render(rep):
               sum(1 for v in rep["failed_job"].values() if v["how"].startswith("too late")),
               rep["failed_job_lines"], len(rep["failed_job"]),
               "" if rep["failed_job"] else " -- TRUNCATED: no failed job traced to a turtle, so this item has no evidence"),
+          _loss_line(rep["losses"]),
           "- No turtle decommissioned: **%d decommissioned** (and %d expected hands, %d duplicate id(s) from a crash, counted "
           "apart)" % (c["decommissioned"], c["expected_hands"], c.get("duplicate_id", 0)),
           "- No wait cleared only by a timer (the user, 2026-11-17): **%d wait(s) cleared only by a timer**%s (evidence: %d log "
           "lines scanned; %d ATC sweep(s) and %d other silence net(s) (partner silence, job timeouts) for a turtle never heard again, "
-          "counted apart as dead)" % (
+          "counted apart as dead; %d job(s) taken from a turtle a crash had silenced, accepted)" % (
               len(rep["timer_clears"]), (" -- " + ", ".join("%s %d" % (k, n) for k, n in sorted(
                   {c["kind"]: sum(1 for x in rep["timer_clears"] if x["kind"] == c["kind"]) for c in rep["timer_clears"]}.items())))
               if rep["timer_clears"] else "", rep["timer_evidence"]["lines_scanned"], rep["timer_evidence"]["dead_sweeps"],
-              rep["timer_evidence"].get("dead_partners", 0)),
+              rep["timer_evidence"].get("dead_partners", 0), rep["timer_evidence"].get("crash_silenced", 0)),
           "- No ATC wait left standing: **%d ATC wait(s) never cleared** (evidence: %d atc_wait(s) raised, %d cleared by the "
           "turtle measuring its facing)" % (sum(1 for w in rep["atc_waits"] if w["cleared"] is None), len(rep["atc_waits"]),
                                              sum(1 for w in rep["atc_waits"] if w["cleared"] is not None)),
@@ -1520,6 +1649,12 @@ def _render(rep):
           "a failed one is also a NEEDS HANDS verdict above)" % (rep["rescues"]["stranded"], rep["rescues"]["rescued"],
                                                                  rep["rescues"]["failed"]),
           "- Verdicts: %s; stuck at least once: %d" % (", ".join("%s %d" % (k, c[k]) for k in VERDICTS), rep["stuck_ever"])]
+    for kind in ("deleted", "deleted_elsewhere", "asleep", "copied"):
+        for r in rep["losses"][kind]:
+            o.append("    - %s %s: %s" % (kind.replace("_", " "), r["id"], "in chunks %s" % r["chunks"] if kind == "copied" else
+                                          "last heard run %s (%s); its job: %s" % (
+                                              _hm(r["heard"]), r["crash"] or "no crash",
+                                              "%s, %s" % (r["job"], r["job_how"]) if r["job"] else r["job_how"])))
     if judged == 0:
         o.append("- TRUNCATED: no turtle could be judged, so none of the counts above is evidence")
     misses = [(t, v) for t, v in sorted(rep["failed_job"].items(), key=lambda kv: _node_key(kv[0]))

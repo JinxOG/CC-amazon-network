@@ -8,14 +8,16 @@ import json
 import os
 import random
 import shutil
+import struct
 import sys
 import tempfile
 import time
 import unittest
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "t2"))
-from shakeout import report  # noqa: E402
+from shakeout import losses, report  # noqa: E402
 
 MIN = 60000
 HOUR = 60 * MIN
@@ -810,6 +812,178 @@ def make_run(hours, missing_hours=(), jobs_in_hours=None, disk=None, extra_lines
                                 "disk_bytes": int(disk(t)) if disk else 250000, "disk_free": None, "pending": 2, "jobs": [],
                                 "turtles": turtles}) + "\n")
     return run
+
+
+def region(run, chunks):
+    """<run>/world/region/r.0.0.mca holding one chunk per entry: the ComputerIds saved in it."""
+    d = os.path.join(run, "world", "region")
+    os.makedirs(d, exist_ok=True)
+    head, body = bytearray(8192), b""
+    for i, ids in enumerate(chunks):
+        raw = b"".join(b"\x03\x00\x0aComputerId" + struct.pack(">i", v) for v in ids) + b"pad"
+        z = zlib.compress(raw)
+        rec = struct.pack(">I", len(z) + 1) + b"\x02" + z
+        rec += b"\0" * (-len(rec) % 4096)
+        head[i * 4:i * 4 + 3] = struct.pack(">I", 2 + len(body) // 4096)[1:]
+        head[i * 4 + 3] = len(rec) // 4096
+        body += rec
+    with open(os.path.join(d, "r.0.0.mca"), "wb") as f:
+        f.write(bytes(head) + body)
+
+
+CRASH = 30 * MIN        # restart_burst5 starts here; its five restarts are done 8 min later
+
+
+def loss_run(gone_at, ids_saved, hours=2, extra_lines=(), fault="restart_burst5", args=None, back_at=None):
+    """A run whose one fault is at CRASH. gone_at: {node number: when it was last heard} (back_at: heard again from then).
+    ids_saved: the chunks of the saved world, or None for no world."""
+    def turtles_at(t):
+        out = {}
+        for n, last in gone_at.items():
+            heard = t <= last or (back_at is not None and t >= back_at)
+            out["node_%d" % n] = {"x": 300 + (t // MIN if heard else 0), "y": 210, "z": -2800 + n, "status": "WORKING",
+                                  "phase": "TRAVELLING", "dockX": 171, "dockZ": -2806, "lastSeen": T0 + min(t, last),
+                                  "online": heard, "role": "MINER"}
+        return out
+    lines = list(extra_lines)
+    for n, last in gone_at.items():
+        lines.append((last, "node_%d" % n, "-", "[MINER] phase TRAVELLING"))
+        if back_at is not None:
+            lines.append((back_at, "node_%d" % n, "-", "[MINER] phase TRAVELLING"))
+    run = make_run(hours, extra_lines=lines, turtles_at=turtles_at,
+                   entries=[{"id": "f001", "t_ms": CRASH, "fault": fault, "args": args if args is not None else {"count": 5},
+                             "quiet_ms": 25 * MIN}])
+    with open(os.path.join(run, "shakeout", "faults.jsonl"), "w") as f:
+        for phase, at in (("start", CRASH), ("begin", CRASH + 8 * MIN)):
+            f.write(json.dumps({"wall_ms": CRASH, "time": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime((T0 + at) / 1000)),
+                                "id": "f001", "fault": fault, "phase": phase}) + "\n")
+    if ids_saved is not None:
+        region(run, ids_saved)
+    return run
+
+
+class SavedWorldLosses(unittest.TestCase):
+    """The head engineer's ruling (2026-12-02): losses are counted from the saved world, after the server has stopped."""
+
+    def rep(self, *a, **k):
+        run = loss_run(*a, **k)
+        self.addCleanup(shutil.rmtree, run, True)
+        return report.build_report(run)
+
+    def test_the_scan_finds_what_is_saved_and_counts_copies(self):
+        run = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, run, True)
+        region(run, [[5, 6], [6], [99]])
+        s = losses.scan_world(os.path.join(run, "world"), {5, 6, 7})
+        self.assertEqual({i: len(v) for i, v in s["found"].items()}, {5: 1, 6: 2})
+        self.assertEqual((s["chunks"], s["unread"]), (3, 0))
+
+    def test_a_turtle_deleted_by_a_crash_is_counted_not_failed(self):
+        rep = self.rep({7: 29 * MIN}, [[5]])
+        self.assertEqual(rep["verdicts"]["node_7"], "deleted")
+        self.assertEqual(rep["not_recovered"], [])
+        self.assertEqual((rep["counts"]["lost"], rep["stuck_at_end"], rep["gone_at_end"]), (0, 0, 0))
+        L = rep["losses"]
+        self.assertEqual(([d["id"] for d in L["deleted"]], L["deleted_elsewhere"], L["verdict"]), (["node_7"], [], "PASS"))
+        self.assertEqual((L["control_found"], L["control"]), (1, 1))
+        self.assertIn("1 deleted by a crash", report._render(rep))
+
+    def test_a_turtle_deleted_at_any_other_time_fails(self):
+        for last in (20 * MIN, 60 * MIN):          # long before the crash, and well after it
+            rep = self.rep({7: last}, [[5]])
+            self.assertEqual(rep["verdicts"]["node_7"], "lost", last)
+            self.assertEqual((rep["losses"]["deleted"], rep["losses"]["verdict"]), ([], "FAIL"))
+            self.assertEqual(rep["not_recovered"], ["node_7"])
+            self.assertTrue(any("not in the saved world" in r for a in rep["turtles"] for r in a["reasons"]))
+
+    def test_only_an_unsaved_restart_is_a_crash(self):
+        clean = self.rep({7: 29 * MIN}, [[5]], fault="world_restart", args={"kind": "clean"})
+        self.assertEqual((clean["verdicts"]["node_7"], clean["losses"]["verdict"]), ("lost", "FAIL"))
+        crash = self.rep({7: 29 * MIN}, [[5]], fault="world_restart", args={"kind": "crash"})
+        self.assertEqual((crash["verdicts"]["node_7"], crash["losses"]["verdict"]), ("deleted", "PASS"))
+        dispatch = self.rep({7: 29 * MIN}, [[5]], fault="server_crash", args={"down_ms": 8 * MIN})
+        self.assertEqual(dispatch["verdicts"]["node_7"], "lost")
+
+    def test_nine_deleted_pass_and_ten_fail(self):
+        nine = self.rep({n: 29 * MIN for n in range(10, 19)}, [[5]])
+        ten = self.rep({n: 29 * MIN for n in range(10, 20)}, [[5]])
+        self.assertEqual((len(nine["losses"]["deleted"]), nine["losses"]["verdict"]), (9, "PASS"))
+        self.assertEqual((len(ten["losses"]["deleted"]), ten["losses"]["verdict"]), (10, "FAIL"))
+
+    def test_a_scan_that_finds_none_of_the_living_proves_nothing(self):
+        rep = self.rep({7: 29 * MIN}, [[99]])
+        self.assertEqual(rep["losses"]["verdict"], report.TRUNCATED)
+        self.assertEqual(rep["verdicts"]["node_7"], "decommissioned")
+        self.assertEqual(rep["verdicts"]["node_5"], "ok")
+        none = self.rep({7: 29 * MIN}, None)
+        self.assertEqual((none["losses"]["verdict"], none["verdicts"]["node_7"]), (report.TRUNCATED, "decommissioned"))
+        self.assertIn("TRUNCATED", [l for l in report._render(none).splitlines() if "saved world" in l][0])
+
+    def test_one_of_the_living_missing_from_the_scan_fails(self):
+        rep = self.rep({7: 2 * HOUR}, [[5]])
+        self.assertEqual((rep["losses"]["control_found"], rep["losses"]["control"], rep["losses"]["verdict"]), (1, 2, "FAIL"))
+
+    def test_copies_are_counted_apart(self):
+        rep = self.rep({7: 2 * HOUR}, [[5, 7], [7]])
+        self.assertEqual(([c["id"] for c in rep["losses"]["copied"]], rep["losses"]["verdict"]), (["node_7"], "PASS"))
+        self.assertEqual(rep["verdicts"]["node_7"], "ok")
+
+    JOB = [(10 * MIN, "server", "INFO", "Dispatched job_0301 [MINE] -> node_7 (solo)"),
+           (10 * MIN + 1, "server", "INFO", "Job job_0301 accepted by node_7"),
+           (50 * MIN, "server", "WARN", "Absent-turtle job job_0301: node_7 not online for >5min — requeueing"),
+           (50 * MIN + 1, "server", "WARN", "Job job_0301 back to queue (from node_7: turtle_absent)"),
+           (55 * MIN, "server", "INFO", "Dispatched job_0301 [MINE] -> node_9 (solo)")]
+    DONE = [(80 * MIN, "server", "INFO", "Job complete: job_0301")]
+
+    def test_asleep_is_ok_when_another_finished_its_job(self):
+        rep = self.rep({7: 29 * MIN}, [[5, 7]], extra_lines=self.JOB + self.DONE)
+        self.assertEqual((rep["verdicts"]["node_7"], rep["not_recovered"]), ("asleep", []))
+        self.assertEqual((rep["losses"]["asleep"][0]["job"], rep["losses"]["asleep"][0]["job_ok"]), ("job_0301", True))
+        self.assertEqual(rep["losses"]["verdict"], "PASS")
+        idle = self.rep({7: 29 * MIN}, [[5, 7]])                 # it held no job: nothing to finish
+        self.assertEqual(idle["verdicts"]["node_7"], "asleep")
+
+    def test_its_job_is_found_though_the_dispatch_line_was_lost(self):
+        # payload-j: the server's log lost the dispatch; the job shows in any of these, and not holding one was believed
+        for line in ("Assigned sector (608,-1408) [SURVEY] to node_7 [job_0301]", "Re-linked node_7 to job job_0301 at 1,2,3"):
+            rep = self.rep({7: 29 * MIN}, [[5, 7]], extra_lines=[(20 * MIN, "server", "INFO", line)] + self.DONE)
+            self.assertEqual((rep["losses"]["asleep"][0]["job"], rep["losses"]["asleep"][0]["job_ok"]), ("job_0301", True), line)
+        for line in ("Restored job job_0301 [MINE] assignedTo=node_7 — waiting for turtle to reconnect",
+                     "Job job_0301 back to queue (from node_7: turtle_absent)"):
+            rep = self.rep({7: 29 * MIN}, [[5, 7]], extra_lines=[(36 * MIN, "server", "INFO", line)] + self.DONE)
+            self.assertEqual(rep["losses"]["asleep"][0]["job"], "job_0301", line)
+
+    def test_asleep_with_its_job_unfinished_is_not_recovered(self):
+        rep = self.rep({7: 29 * MIN}, [[5, 7]], extra_lines=self.JOB)
+        self.assertEqual((rep["verdicts"]["node_7"], rep["not_recovered"]), ("decommissioned", ["node_7"]))
+        self.assertEqual(rep["losses"]["asleep"][0]["job_ok"], False)
+        self.assertTrue(any("job_0301" in r for a in rep["turtles"] for r in a["reasons"]))
+
+    def test_asleep_at_any_other_time_is_judged_as_before(self):
+        rep = self.rep({7: 20 * MIN}, [[5, 7]])
+        self.assertEqual((rep["verdicts"]["node_7"], rep["losses"]["asleep"]), ("decommissioned", []))
+
+    def test_a_supports_job_is_the_delivery_it_was_with(self):
+        pair = [(10 * MIN, "server", "INFO", "Dispatched job_0401 [DELIVER] -> node_8, job_0402 -> node_7"),
+                (70 * MIN, "server", "INFO", "Job complete: job_0401")]
+        rep = self.rep({7: 29 * MIN}, [[5, 7]], extra_lines=pair)
+        self.assertEqual((rep["losses"]["asleep"][0]["job"], rep["losses"]["asleep"][0]["job_ok"]), ("job_0401", True))
+
+    def test_a_job_taken_from_a_turtle_a_crash_silenced_is_no_timer_failure(self):
+        late = [(50 * MIN, "server", "WARN", "Absent-turtle job job_0301: node_7 not online for >5min — requeueing"),
+                (51 * MIN, "server", "WARN", "Job job_0302 back to queue (from node_7: turtle_timeout)")]
+        rep = self.rep({7: 29 * MIN}, [[5, 7]], extra_lines=late, back_at=60 * MIN)
+        self.assertEqual((rep["timer_clears"], rep["timer_evidence"]["crash_silenced"]), ([], 2))
+        # silenced long before the crash: still a failure
+        other = self.rep({7: 15 * MIN}, [[5, 7]], extra_lines=late, back_at=60 * MIN)
+        self.assertEqual([c["kind"] for c in other["timer_clears"]], ["absent_requeue", "turtle_timeout"])
+        # heard after the crash and silent again before the timer: not the crash's doing
+        heard = self.rep({7: 29 * MIN}, [[5, 7]], extra_lines=late + [(43 * MIN, "node_7", "-", "back")], back_at=60 * MIN)
+        self.assertEqual(len(heard["timer_clears"]), 2)
+
+    def test_a_deleted_turtle_is_in_no_jam(self):
+        rep = self.rep({n: 29 * MIN for n in (7, 8, 9)}, [[5]])
+        self.assertEqual((rep["jams"], rep["stuck_at_end"]), ([], 0))
 
 
 if __name__ == "__main__":
