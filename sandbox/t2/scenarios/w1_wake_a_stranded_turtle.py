@@ -126,14 +126,47 @@ def steps(ctx):
     else:
         ctx.note("ARM 1: loading the chunk straight away")
 
-    # ---- load its OWN chunk, and prove the load took ----
-    ctx.note("forceload: %s" % c.command("forceload add %d %d" % (x, z)).strip()[:120])
+    # ---- load the area its chunk is in, and prove the load took ----
+    #
+    # AN AREA, NOT THE ONE CHUNK, and this is not belt-and-braces. The head engineer measured replay-k's four late
+    # miners booting 21-27 minutes after an unsaved kill, and three of them logged "JOURNAL DISAGREES WITH GPS" by 12,
+    # 2 and 17 blocks; their reading is that the world rolls back to its last SAVE while CC's own files do not. So the
+    # position I recorded from the dump is where the turtle was AT THE KILL, and after the restart it may stand up to
+    # ~17 blocks away -- which can be over a chunk border. Forceloading the single chunk would then load a chunk the
+    # turtle is not in, it would never wake, and this run would report a confident false "a chunk load is not enough".
+    # +/-2 chunks covers that drift with room to spare.
+    cx, cz = x >> 4, z >> 4
+    ctx.note("forceload %d,%d..%d,%d (chunks %d,%d..%d,%d): %s"
+             % ((cx - 2) * 16, (cz - 2) * 16, (cx + 2) * 16, (cz + 2) * 16, cx - 2, cz - 2, cx + 2, cz + 2,
+                c.command("forceload add %d %d %d %d"
+                          % ((cx - 2) * 16, (cz - 2) * 16, (cx + 2) * 16 + 15, (cz + 2) * 16 + 15)).strip()[:100]))
     now_loaded = "passed" in c.command("execute if loaded %d %d %d" % (x, y, z)).lower()
     ctx.expect(now_loaded,
-               "the forceload actually loaded its chunk (%s) -- a wake-up that was never offered a loaded chunk is "
-               "not a reading about waking" % now_loaded)
+               "the forceload actually loaded the chunk it was in at the kill (%s) -- a wake-up that was never "
+               "offered a loaded chunk is not a reading about waking" % now_loaded)
     if not now_loaded:
         return
+
+    # AND WHERE IS IT REALLY? Once a chunk is loaded its computer appears in the dump, so this is the first chance
+    # since the kill to ask the world where the turtle actually stands -- which also measures the rollback the head
+    # engineer inferred, rather than taking it on trust.
+    found = None
+    for _ in range(6):
+        row = c.computers().get(cid)
+        if row and row.get("pos"):
+            found = row
+            break
+        time.sleep(10)
+    if found:
+        fx, fy, fz = found["pos"]
+        ctx.note("IN THE DUMP after the load: at %d,%d,%d, on=%s. At the kill it was %d,%d,%d, so it moved %d blocks "
+                 "(chunk %d,%d vs %d,%d) -- a non-zero figure here IS the save rollback, measured"
+                 % (fx, fy, fz, found.get("on"), x, y, z,
+                    abs(fx - x) + abs(fy - y) + abs(fz - z), fx >> 4, fz >> 4, cx, cz))
+    else:
+        ctx.note("NOT IN THE DUMP even with its chunk loaded -- so either the rollback put it outside the loaded "
+                 "area, or a computer in a loaded chunk is not listed until it runs. Either way the wake-up reading "
+                 "below is INCONCLUSIVE rather than a no.")
 
     # ---- THE MEASUREMENT: does a loaded chunk alone bring it back? ----
     def awake():
@@ -169,9 +202,16 @@ def steps(ctx):
                    "and booted when told to. So the rescue needs something that switches it on rather than only "
                    "loading it -- and since an adjacent computer is what a turtle can reach, the next question is "
                    "whether the peripheral API exposes turnOn() to a neighbour (needs a turtle-side probe, M7)." % cid)
+    elif not found:
+        # SAYING INCONCLUSIVE RATHER THAN NO. If the turtle never appeared in the dump, we cannot show the loaded
+        # area contained it, and "it did not wake" and "we loaded the wrong ground" look identical from here. A
+        # confident no would be the most expensive possible wrong answer: W3 would redesign the rescue around it.
+        verdict = ("INCONCLUSIVE: node_%d never appeared in the dump even with chunks %d,%d..%d,%d loaded, so this "
+                   "run cannot show it was ever offered a loaded chunk. Widen the area or take the position from its "
+                   "journal before reading anything into the silence." % (cid, cx - 2, cz - 2, cx + 2, cz + 2))
     else:
-        verdict = ("IT COULD NOT BE WOKEN AT ALL: chunk loaded, turn-on issued, and node_%d never booted. If this "
-                   "holds up, a stranded flyer cannot be recovered by anything in the world and the rescue as "
-                   "designed cannot work." % cid)
+        verdict = ("IT COULD NOT BE WOKEN AT ALL: it was listed in the dump at %s with its chunk loaded, turn-on was "
+                   "issued, and node_%d never booted. If this holds up, a stranded flyer cannot be recovered by "
+                   "anything in the world and the rescue as designed cannot work." % (found.get("pos"), cid))
     ctx.note("WAKE-UP VERDICT (arm %s): %s" % ("2, gap %.0fs" % WAKE_GAP_S if WAKE_GAP_S else "1, immediate", verdict))
     ctx.expect(True, "the experiment produced a reading: %s" % verdict)
