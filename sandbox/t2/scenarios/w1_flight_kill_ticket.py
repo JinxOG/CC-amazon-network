@@ -77,6 +77,34 @@ SETTLE_GAME_S = 240
 KILL_MODE = (os.environ.get("W1_KILL_MODE") or "crash").strip().lower()
 
 
+def others_holding(cid, x, z, loaders):
+    """Chunk tickets within 2 chunks that are NOT this miner's own.
+
+    EXCLUDING ITSELF IS THE WHOLE POINT. `chunk list` reports a flying miner
+    among the ticket holders -- that is my own run w1-lane-ticket-d's finding
+    and the premise of this card -- so a check that counted every ticket near
+    the turtle counted the turtle, and could never be satisfied by any
+    position in the world. Run crash-c failed on exactly that.
+
+    What the card needs is whether anything OTHER than its own running
+    computer is holding the chunk up, because that is W3's split: a miner
+    over its own sector sits beside a loader standing in the world and
+    resumed in every case they measured; a miner on the lane carries its
+    loader and has nothing but itself."""
+    near = []
+    for l in loaders:
+        try:
+            lid = int(l.get("computer"))
+        except (TypeError, ValueError):
+            lid = None
+        lx, lz = l.get("chunk_x"), l.get("chunk_z")
+        if lx is None or lz is None or lid == cid:
+            continue
+        if max(abs(lx - (x >> 4)), abs(lz - (z >> 4))) <= 2:
+            near.append((lid, lx, lz))
+    return near
+
+
 def steps(ctx):
     ctx.wait_registered(14, 300)
     c = ctx.control
@@ -102,33 +130,6 @@ def steps(ctx):
     # whether the computer is RUNNING. /state would give a lagging reported
     # position, which is the mistake that cost run w1-lane-ticket-a.
     flyer = {"id": None, "pos": None, "near": None}
-
-    def others_holding(cid, x, z, loaders):
-        """Chunk tickets within 2 chunks that are NOT this miner's own.
-
-        EXCLUDING ITSELF IS THE WHOLE POINT. `chunk list` reports a flying miner
-        among the ticket holders -- that is my own run w1-lane-ticket-d's finding
-        and the premise of this card -- so a check that counted every ticket near
-        the turtle counted the turtle, and could never be satisfied by any
-        position in the world. Run crash-c failed on exactly that.
-
-        What the card needs is whether anything OTHER than its own running
-        computer is holding the chunk up, because that is W3's split: a miner
-        over its own sector sits beside a loader standing in the world and
-        resumed in every case they measured; a miner on the lane carries its
-        loader and has nothing but itself."""
-        near = []
-        for l in loaders:
-            try:
-                lid = int(l.get("computer"))
-            except (TypeError, ValueError):
-                lid = None
-            lx, lz = l.get("chunk_x"), l.get("chunk_z")
-            if lx is None or lz is None or lid == cid:
-                continue
-            if max(abs(lx - (x >> 4)), abs(lz - (z >> 4))) <= 2:
-                near.append((lid, lx, lz))
-        return near
 
     def in_flight():
         # ALONE as well as high. Crash-c staged node_183 at 171,200,-2813, which

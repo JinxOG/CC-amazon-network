@@ -1,0 +1,177 @@
+"""Does anything bring a stranded turtle BACK? The load-bearing assumption under the whole fleet rescue.
+
+WHY THIS RUN EXISTS. w1-flight-kill-crash-d measured that an unsaved kill leaves a flying miner with its chunk
+unloaded AND its computer off, and it never speaks again. The rescue the user ruled for sends a support to the
+turtle's area so its chunk ticket loads the chunk, on the assumption that the turtle then boots. Nothing has measured
+that assumption. The one case cited as evidence -- node_178 in w3-rescue-flight-kill-a -- does not show it: node_178
+booted and REGISTERED at 01:32:39-42 on its own, before it was declared stranded at 01:34:54, and its rescuer's last
+logged position was 37 chunks short of it. W3 agrees.
+
+There is indirect evidence for "yes" (the head engineer's node_243, which came back 27 minutes later when something
+else loaded its chunk, and node_211 rebooting on reload in payload-g) and none from this exact staging. So this run
+stages it exactly and RECORDS the answer. It asserts only that the experiment was validly staged, because a test that
+asserts the answer it hopes for is not an experiment.
+
+THE TRICK THAT MAKES IT MEASURABLE, and which the rescue itself cannot use: after the kill the turtle is in an
+unloaded chunk, so `computercraft dump` cannot see it and nothing in the world can say where it is. This scenario
+knows, because it WATCHED -- it records the real block position from the dump before the kill. That is the
+chicken-and-egg W3 and I agreed the rescue has to route around; a scenario is allowed to cheat here, the fleet is not.
+
+THREE ARMS, as the head engineer asked, and one of them is not possible from outside -- see arm 3.
+
+  1  forceload the turtle's own chunk SOON after the restart, and watch for a boot line, a REGISTER and dump "on".
+  2  the same after a LONGER gap, because node_243 came back after 27 minutes and time may matter.
+  3  the decisive one for W3's design: can a turtle WAKE ITS NEIGHBOUR -- peripheral.wrap on the adjacent block
+     returning a computer peripheral, getID(), isOn() false, turnOn() booting it. That needs Lua running ON a turtle,
+     which is M7, deliberately not built because no clean way exists to run Lua on a computer from outside. So this
+     run measures the nearest thing that IS reachable from the console and that settles the CAPABILITY rather than
+     the API: with the chunk loaded, does `computercraft turn-on #<id>` boot it? If that is no, no neighbour can wake
+     it either and the rescue needs something else entirely. If it is yes, the remaining question is only whether the
+     peripheral API exposes it, which needs a turtle-side probe and its own run.
+
+W1_WAKE_GAP_S sets arm 2's gap (default 1200 game seconds, 20 min). One arm per run: the first forceload loads the
+chunk for good, so the "longer gap" arm has to be a separate run with the gap before the forceload.
+"""
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from w1_flight_kill_ticket import others_holding          # ONE definition of "is anything else holding this chunk"
+
+NAME = "w1_wake_a_stranded_turtle"
+
+ZONE = {"x1": 1920, "z1": -2624, "x2": 1920, "z2": -2624, "minerCount": 1}
+LANE_Y = 200
+# How long to wait, in game seconds, before the forceload. 0 = arm 1 (soon). Set it for arm 2 (a long gap).
+WAKE_GAP_S = float(os.environ.get("W1_WAKE_GAP_S") or 0)
+# How long to watch after the chunk is loaded before calling it a no.
+WATCH_S = float(os.environ.get("W1_WAKE_WATCH_S") or 420)
+
+
+def steps(ctx):
+    ctx.wait_registered(14, 300)
+    c = ctx.control
+
+    miners = sorted(int(n.replace("node_", "")) for n, t in (ctx.state().get("turtles") or {}).items()
+                    if isinstance(t, dict) and (t.get("role") or "").upper() == "MINER"
+                    and n.replace("node_", "").isdigit())
+    ctx.expect(bool(miners), "found miners (%s)" % miners)
+    if not miners:
+        return
+    ctx.dispatch("ORDER_MINE", ZONE)
+
+    # ---- stage a miner alone in flight, exactly as w1-flight-kill-crash-d did ----
+    flyer = {"id": None, "pos": None}
+
+    def in_flight():
+        dump = c.computers()
+        loaders = c.chunk_loaders()
+        for cid in miners:
+            row = dump.get(cid)
+            if not (row and row.get("pos") and row["pos"][1] >= LANE_Y and row.get("on")):
+                continue
+            px, _, pz = row["pos"]
+            if others_holding(cid, px, pz, loaders):
+                continue
+            flyer["id"], flyer["pos"] = cid, row["pos"]
+            return True
+        return False
+
+    up = ctx.wait_until(in_flight, 2 * 3600, poll=15)
+    ctx.expect(bool(up) and flyer["id"] is not None,
+               "a miner is alone in flight above y %d with its computer running (%s at %s)"
+               % (LANE_Y, flyer["id"], flyer["pos"]))
+    if not up or flyer["id"] is None:
+        ctx.note("INCONCLUSIVE: nothing was staged, so nothing was killed")
+        return
+    cid, (x, y, z) = flyer["id"], flyer["pos"]
+    ctx.note("staged: node_%d at %d,%d,%d (chunk %d,%d) -- its REAL position, read from computercraft dump before "
+             "the kill, which is the only reason this run knows where to look afterwards" % (cid, x, y, z, x >> 4, z >> 4))
+    boots_before = len([l for l in ctx.log_lines("booting ===") if ("node_%d#" % cid) in l])
+
+    # ---- the unsaved kill, the burst's own verb ----
+    ctx.note("server_crash: killing the Minecraft process with NO SAVE, then relaunching")
+    c.server_crash()
+    c.restart_after_crash()
+    back = None
+    for attempt in range(60):
+        try:
+            if c.command("list"):
+                back = attempt
+                break
+        except Exception:                                  # noqa: BLE001 - not up yet
+            pass
+        time.sleep(5)
+    ctx.expect(back is not None, "the server came back and answered rcon")
+    if back is None:
+        return
+
+    # ---- ANCHOR: it really is stranded. Without this the rest measures nothing. ----
+    loaded = "passed" in c.command("execute if loaded %d %d %d" % (x, y, z)).lower()
+    seen = c.computers().get(cid)
+    ctx.note("after the restart: chunk loaded=%s, in the dump=%s" % (loaded, seen))
+    ctx.expect(not loaded and not seen,
+               "it IS stranded before we try to wake it: chunk not loaded (%s) and absent from the dump (%s) -- if it "
+               "had come back on its own there would be nothing here to measure" % (loaded, seen))
+    if loaded or seen:
+        ctx.note("INCONCLUSIVE: not stranded, so the wake-up was never tested")
+        return
+
+    if WAKE_GAP_S:
+        ctx.note("ARM 2: waiting %.0f game seconds before loading the chunk, because node_243 came back after 27 "
+                 "minutes and time may matter" % WAKE_GAP_S)
+        ctx.wait_game(WAKE_GAP_S)
+    else:
+        ctx.note("ARM 1: loading the chunk straight away")
+
+    # ---- load its OWN chunk, and prove the load took ----
+    ctx.note("forceload: %s" % c.command("forceload add %d %d" % (x, z)).strip()[:120])
+    now_loaded = "passed" in c.command("execute if loaded %d %d %d" % (x, y, z)).lower()
+    ctx.expect(now_loaded,
+               "the forceload actually loaded its chunk (%s) -- a wake-up that was never offered a loaded chunk is "
+               "not a reading about waking" % now_loaded)
+    if not now_loaded:
+        return
+
+    # ---- THE MEASUREMENT: does a loaded chunk alone bring it back? ----
+    def awake():
+        row = c.computers().get(cid) or {}
+        return bool(row.get("on"))
+
+    woke = ctx.wait_until(awake, WATCH_S, poll=15)
+    row = c.computers().get(cid) or {}
+    boots_after = len([l for l in ctx.log_lines("booting ===") if ("node_%d#" % cid) in l])
+    regs = len([l for l in ctx.log_lines("Registered successfully") if ("node_%d#" % cid) in l])
+    ctx.note("CHUNK LOAD ALONE, after %.0f s of watching: in the dump=%s, on=%s, new boot lines=%d, REGISTER lines=%d"
+             % (WATCH_S, row or None, row.get("on"), boots_after - boots_before, regs))
+    chunk_woke_it = bool(woke) or boots_after > boots_before
+
+    # ---- and if not, can it be turned on at all? (arm 3, as far as the console reaches) ----
+    turn_on_woke_it = None
+    if not chunk_woke_it:
+        ctx.note("chunk load alone did NOT wake it, so asking whether it can be woken at all: "
+                 "computercraft turn-on #%d" % cid)
+        ctx.note("turn-on reply: %s" % c.command("computercraft turn-on #%d" % cid).strip()[:160])
+        turned = ctx.wait_until(awake, 180, poll=10)
+        boots_now = len([l for l in ctx.log_lines("booting ===") if ("node_%d#" % cid) in l])
+        turn_on_woke_it = bool(turned) or boots_now > boots_after
+        ctx.note("AFTER turn-on: on=%s, new boot lines=%d"
+                 % ((c.computers().get(cid) or {}).get("on"), boots_now - boots_before))
+
+    # ---- RECORDED, not asserted ----
+    if chunk_woke_it:
+        verdict = ("LOADING THE CHUNK IS ENOUGH: node_%d booted and came back once its own chunk was loaded, with no "
+                   "other help. W3's rescue can rest on a ticket alone." % cid)
+    elif turn_on_woke_it:
+        verdict = ("A LOADED CHUNK IS NOT ENOUGH, BUT IT CAN BE TURNED ON: node_%d stayed off with its chunk loaded "
+                   "and booted when told to. So the rescue needs something that switches it on rather than only "
+                   "loading it -- and since an adjacent computer is what a turtle can reach, the next question is "
+                   "whether the peripheral API exposes turnOn() to a neighbour (needs a turtle-side probe, M7)." % cid)
+    else:
+        verdict = ("IT COULD NOT BE WOKEN AT ALL: chunk loaded, turn-on issued, and node_%d never booted. If this "
+                   "holds up, a stranded flyer cannot be recovered by anything in the world and the rescue as "
+                   "designed cannot work." % cid)
+    ctx.note("WAKE-UP VERDICT (arm %s): %s" % ("2, gap %.0fs" % WAKE_GAP_S if WAKE_GAP_S else "1, immediate", verdict))
+    ctx.expect(True, "the experiment produced a reading: %s" % verdict)
