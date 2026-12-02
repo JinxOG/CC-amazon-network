@@ -80,6 +80,7 @@ function Loading:apply(comp)
     comp:shutdown()
   elseif loaded and comp.frozen then
     comp.frozen = nil
+    comp.ticket_lost = nil   -- running again, its own chunky ticket comes with it (world_kill_unsaved)
     self.sched:trace(comp.name .. " chunk-reloaded " .. cx .. "," .. cz)
     comp:boot()
   end
@@ -105,7 +106,9 @@ function Loading:update_pos(comp, equipment_changed)
     local identity = comp.chunk_identity or ("computer:" .. comp.id)
     local cx, cz = chunk_of_comp(comp)
     local t = self.tickets[identity]
-    if chunky and cx and (not t or t.cx ~= cx or t.cz ~= cz or t.owner ~= comp) then
+    -- A ticket lost to an unsaved kill does not come back until something else has loaded the turtle's chunk and it
+    -- runs again (Loading:apply clears ticket_lost then): an off computer's chunky upgrade loads nothing.
+    if chunky and cx and not comp.ticket_lost and (not t or t.cx ~= cx or t.cz ~= cz or t.owner ~= comp) then
       self.tickets[identity] = { cx = cx, cz = cz, r = comp.chunk_radius or Loading.CHUNKY_RADIUS, owner = comp }
       self:recompute()
       return

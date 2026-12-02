@@ -640,6 +640,9 @@ local function firstSight(msg)
         logWarn("PARKED: " .. tostring(type(msg.payload) == "table" and msg.payload.reason or "the server says another turtle shares my id")
             .. " -- staying where I am")
     end
+    -- THE FLEET RESCUE: every turtle this rescuer came for is heard again (the server's RESCUE_DONE).
+    -- Noted here, where every message passes, for the rescue job to read between its steps.
+    if msg.type == proto.MSG.RESCUE_DONE and msg.from == "server" then _self.rescueDone = true end
     if msg.type == proto.MSG.UNPARK and msg.from == "server" and _self.parked then
         _self.parked = false
         logInfo("UNPARKED: my duplicate is seen to -- moving again")
@@ -704,6 +707,8 @@ local function napHeeding(secs, listen)
 end
 base._napHeeding = napHeeding
 function base.isParkedForTest() return _self.parked == true end
+function base.rescueDone()      return _self.rescueDone == true end
+function base.resetRescueDone() _self.rescueDone = nil end
 base._recentCount  = function() return #_recentKeys end
 base._RECENT_MAX   = RECENT_MAX
 

@@ -406,6 +406,22 @@ return {
         assert_eq(base.isParkedForTest(), false, "moving again")
     end,
 
+    -- The fleet rescue (the user's ruling, 2026-12-01): the rescuer's hold ends on an event -- the server's
+    -- RESCUE_DONE, noted wherever it is read -- never on its own; a RESCUE_DONE from anyone else is not it.
+    ["a rescuer notes the server's RESCUE_DONE, and only the server's"] = function(assert_eq)
+        local base = fresh()
+        local proto = require("protocol")
+        base._firstSight(proto.encode(proto.MSG.RESCUE_DONE, "node_7", base.getSelfId(), { jobId = "job_1" }))
+        local fake = base.rescueDone()
+        base._firstSight(proto.encode(proto.MSG.RESCUE_DONE, "server", base.getSelfId(), { jobId = "job_1" }))
+        local real = base.rescueDone()
+        base.resetRescueDone()
+        local reset = base.rescueDone()
+        assert_eq(fake, false, "not from a turtle")
+        assert_eq(real, true, "from the server")
+        assert_eq(reset, false, "and cleared for the next rescue")
+    end,
+
     ["a turtle not told PARK moves"] = function(assert_eq)
         local base = fresh()
         local proto = require("protocol")

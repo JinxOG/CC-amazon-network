@@ -96,7 +96,10 @@ function Sim:world_kill_unsaved(t, opts)
     local L = sched.loading
     if L then
       for identity, tk in pairs(L.tickets) do
-        if tk.owner and tk.owner.role ~= "loader" then L.tickets[identity] = nil end
+        if tk.owner and tk.owner.role ~= "loader" then
+          L.tickets[identity] = nil
+          tk.owner.ticket_lost = true
+        end
       end
     end
     for _, c in ipairs(sched.computers) do
@@ -111,6 +114,7 @@ function Sim:world_kill_unsaved(t, opts)
             c.frozen = true
             sched:trace(c.name .. " stranded by the unsaved kill in chunk " .. math.floor(p.x / 16) .. "," .. math.floor(p.z / 16))
           else
+            c.ticket_lost = nil
             c:boot()
           end
         end)

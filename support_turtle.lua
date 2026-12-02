@@ -23,7 +23,94 @@ base.setCanDig(false)
 base.init(proto.ROLE.SUPPORT)
 base.fuel.dockRefuel()
 
+-- ─── THE FLEET RESCUE ────────────────────────────────────────────────────────
+-- The user's ruling (2026-12-01), the Head Engineer's design review. A turtle stranded by an unsaved
+-- kill -- its chunk unloaded, its computer never running again -- wakes only when a chunk loader comes
+-- into its chunk. This support is that loader (chunky, radius 0: its own chunk only). It follows the
+-- turtle's OWN route: the same departure, the same height, the same legs (move.to: X, then Z) towards
+-- the route's far end -- the last known place can be 14 blocks and a chunk stale. It holds where it
+-- meets the turtle (the turtle frozen on the lane ahead of it) or where the server says it is heard
+-- (RESCUE_DONE: any message from it). Then it flies home. Its one timer is the last line: no answer
+-- RESCUE_HOLD_S after it reached the turtle's chunk -- the rescue failed, and a person is asked for.
+local RESCUE_HOLD_S = 300
+
+local DIR_STEP = { [0] = { 0, -1 }, [1] = { 1, 0 }, [2] = { 0, 1 }, [3] = { -1, 0 } }
+
+local function rescueJob(job)
+    local p = job.params or {}
+    base.resetRescueDone()
+    base.setStatus(proto.STATUS.WORKING, job.id)
+    local sky = p.via == "sky"
+    local function done() return base.rescueDone() or base.isRecalled() end
+    print(string.format("[RESCUE] for %s: by %s at y %s, towards %s,%s (last heard at %s,%s,%s)",
+        table.concat(p.targets or {}, ","), tostring(p.via), tostring(p.y), tostring(p.toX), tostring(p.toZ),
+        tostring(p.lastX), tostring(p.lastY), tostring(p.lastZ)))
+
+    -- The target's departure: a sky turtle left at floor level and climbed the dispatch hole's column;
+    -- a tunnel turtle went down the hole.
+    local ok, err = base.depart(sky)
+    if not ok then return base.sendFailed("departure_failed: " .. tostring(err), true) end
+    local q = base.getPos()
+    if sky and not done() then base.move.to(q.x, p.y, q.z) end
+
+    -- Its legs, one cell at a time, looking ahead before each step: a turtle on the lane ahead is the
+    -- one it came for (frozen; nothing else flies a stranded turtle's height band or its tunnel).
+    local met = false
+    for _, axis in ipairs({ "x", "z" }) do
+        while not done() and not met do
+            q = base.getPos()
+            local goal = (axis == "x") and p.toX or p.toZ
+            local cur = (axis == "x") and q.x or q.z
+            if not goal or cur == goal then break end
+            local dir = (axis == "x") and ((goal > cur) and 1 or 3) or ((goal > cur) and 2 or 0)
+            base.move.face(dir)
+            local okI, data = turtle.inspect()
+            if okI and type(data) == "table" and tostring(data.name):find("turtle") then
+                met = true
+                print(string.format("[RESCUE] a turtle ahead at %d,%d,%d -- holding here", q.x + DIR_STEP[dir][1], q.y, q.z + DIR_STEP[dir][2]))
+                -- Radius 0: in ITS chunk. Met across a chunk border, come alongside over it (the sky only;
+                -- a tunnel is one wide, and the near side is the way home).
+                local nx, nz = q.x + DIR_STEP[dir][1], q.z + DIR_STEP[dir][2]
+                if sky and (math.floor(nx / 16) ~= math.floor(q.x / 16) or math.floor(nz / 16) ~= math.floor(q.z / 16)) then
+                    base.move.to(q.x, q.y + 1, q.z)
+                    base.move.to(nx, q.y + 1, nz)
+                end
+                break
+            end
+            local nx, nz = q.x + DIR_STEP[dir][1], q.z + DIR_STEP[dir][2]
+            if not base.move.to(nx, q.y, nz) then met = true; break end
+        end
+        if met or done() then break end
+    end
+
+    -- HOLD, counted from here: in its chunk, or at the route's far end when it was never met.
+    local holdFrom = os.epoch("utc")
+    local reported = 0
+    while not done() and os.epoch("utc") - holdFrom < RESCUE_HOLD_S * 1000 do
+        local now = os.epoch("utc")
+        if now - reported >= 20000 then
+            reported = now
+            q = base.getPos()
+            base.sendProgress(string.format("rescue_hold: %ds at %d,%d,%d for %s", math.floor((now - holdFrom) / 1000),
+                q.x, q.y, q.z, table.concat(p.targets or {}, ",")))
+        end
+        sleep(2)
+    end
+    local heard = base.rescueDone()
+    q = base.getPos()
+    if heard then
+        print("[RESCUE] heard again -- going home")
+    else
+        print(string.format("[RESCUE] no answer in %ds at %d,%d,%d -- going home; a person is asked for", RESCUE_HOLD_S, q.x, q.y, q.z))
+    end
+    if sky then base.returnToDockFromSky() else base.returnToDock() end
+    base.resetRescueDone()
+    if heard then return base.sendComplete() end
+    return base.sendFailed(string.format("rescue_failed: no answer in %ds at %d,%d,%d", RESCUE_HOLD_S, q.x, q.y, q.z), false)
+end
+
 local function supportJob(job)
+    if job.type == proto.JOB.RESCUE then return rescueJob(job) end
     local params      = job.params
     local partnerId   = params.partnerId
     local masterJobId = params.masterJobId

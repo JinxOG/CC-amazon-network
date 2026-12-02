@@ -157,6 +157,53 @@ return {
         assert_eq(n, 0, "nothing sent once it was heard (" .. n .. ")")
     end,
 
+    -- Sim w3_rescue_flyer (2026-12-01): an unsaved kill restarts the server too, and the server keeps its jobs across a
+    -- restart but not its turtles; a turtle that never registers again was unknown to it, so it was never found.
+    -- The last places are kept on disk (positions.dat, every 30 s) and a turtle known only from them is a candidate.
+    ["a turtle the server knows only from before its restart is rescued"] = function(assert_eq)
+        local T, at, restore = server()
+        T.state.registry["node_9"] = { id = "node_9", role = proto.ROLE.MINER, status = proto.STATUS.TRAVELLING, online = true,
+            fuel = 90000, lastSeen = NOW, position = { x = 552, y = 210, z = -2425 } }
+        T.registry.savePositions(NOW)
+        -- the restart: the registry is empty, the positions are read back
+        T.state.registry["node_9"] = nil
+        T.state.lastKnown = nil
+        T.registry.loadPositions()
+        T.state.startedAt = NOW
+        local jid = "job_node_9"
+        T.state.jobs[jid] = { id = jid, type = proto.JOB.MINE, status = "IN_PROGRESS", assignedTo = "node_9", params = {},
+            history = {}, updatedAt = NOW }
+        T.state.miningZones[jid] = { lastAssignments = { node_9 = { x = 544, z = -1664 } } }
+        support(T, "node_301", 0)
+        at(60000);  T.registry.strandCheck(os.epoch("utc"))
+        local early = #assigns(T)
+        at(130000); T.registry.strandCheck(os.epoch("utc"))
+        local a = assigns(T)
+        restore()
+        assert_eq(early, 0, "not within 120 s of the restart (" .. early .. ")")
+        assert_eq(#a, 1, "rescued 120 s after it (" .. #a .. ")")
+        local p = a[1] and a[1].payload.params or {}
+        assert_eq(p.targets and p.targets[1], "node_9", "the turtle known from before")
+        assert_eq(p.y, 210, "at its remembered height")
+    end,
+
+    ["a remembered turtle that registers after the restart is not rescued"] = function(assert_eq)
+        local T, at, restore = server()
+        T.state.registry["node_9"] = { id = "node_9", role = proto.ROLE.MINER, status = proto.STATUS.TRAVELLING, online = true,
+            fuel = 90000, lastSeen = NOW, position = { x = 552, y = 210, z = -2425 } }
+        T.registry.savePositions(NOW)
+        T.state.registry["node_9"] = nil
+        T.state.lastKnown = nil
+        T.registry.loadPositions()
+        T.state.startedAt = NOW
+        at(20000); T.registry.rescueHeard("node_9")
+        support(T, "node_301", 0)
+        at(130000); T.registry.strandCheck(os.epoch("utc"))
+        local n = #assigns(T)
+        restore()
+        assert_eq(n, 0, "heard after the restart: no rescue (" .. n .. ")")
+    end,
+
     ["a rescue that never hears its turtle raises NEEDS HANDS naming the place"] = function(assert_eq)
         local T, at, restore = server()
         miner(T, "node_269", { x = 552, y = 210, z = -2425 }, 130, 544, -1664)

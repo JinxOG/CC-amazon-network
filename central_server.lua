@@ -3577,11 +3577,48 @@ function registry.rescueRoute(id, t)
              lastX = p.x, lastY = p.y, lastZ = p.z }
 end
 
+-- THE LAST PLACES, KEPT ON DISK (sim w3_rescue_flyer, 2026-12-01). An unsaved kill restarts this
+-- server too, and it keeps its jobs across a restart but not its turtles: a turtle that never registers
+-- again -- exactly the stranded one -- was unknown to it. Every 30 s the workers' last places go to
+-- positions.dat; read back at start, a turtle known only from there is a rescue candidate.
+function registry.savePositions(now)
+    if state.positionsSavedAt and now - state.positionsSavedAt < 30000 then return end
+    state.positionsSavedAt = now
+    local out = {}
+    for id, t in pairs(state.registry) do
+        local p = t.position
+        if p and p.x and (t.role == proto.ROLE.MINER or t.role == proto.ROLE.DELIVERY or t.role == proto.ROLE.SUPPORT) then
+            out[id] = { x = p.x, y = p.y, z = p.z, role = t.role, t = math.max(t.lastSeen or 0, (state.heardFromAt or {})[id] or 0) }
+        end
+    end
+    for id, k in pairs(state.lastKnown or {}) do if not out[id] then out[id] = k end end
+    local f = fs.open("positions.dat", "w")
+    if not f then return end
+    f.write(textutils.serialise(out)); f.close()
+end
+
+function registry.loadPositions()
+    state.lastKnown = {}
+    if not fs.exists("positions.dat") then return end
+    local f = fs.open("positions.dat", "r")
+    if not f then return end
+    local data = textutils.unserialise(f.readAll() or ""); f.close()
+    if type(data) == "table" then state.lastKnown = data end
+end
+
 function registry.strandCheck(now)
     state.rescueList = state.rescueList or {}
     state.rescueOf = state.rescueOf or {}
     local B = registry.BASE_BOX
-    for id, t in pairs(state.registry) do
+    -- Known now, or only from before this server's start (never registered since).
+    local known = {}
+    for id, t in pairs(state.registry) do known[id] = t end
+    for id, k in pairs(state.lastKnown or {}) do
+        if not state.registry[id] then
+            known[id] = { id = id, role = k.role, lastSeen = k.t, position = { x = k.x, y = k.y, z = k.z } }
+        end
+    end
+    for id, t in pairs(known) do
         local p = t.position
         if (t.role == proto.ROLE.MINER or t.role == proto.ROLE.DELIVERY or t.role == proto.ROLE.SUPPORT)
            and not state.rescueOf[id] and p and p.x and p.z
@@ -7484,6 +7521,7 @@ function server.run()
     loadMiningZones()
     loadOreThresholds()
     registry.loadHolds()
+    registry.loadPositions()
     print("Console ready. Type 'help' for commands.")
 
     local dispatchTimer    = os.startTimer(CFG.DISPATCH_INTERVAL)
@@ -8069,6 +8107,7 @@ function server.run()
                 local ok_h, err_h = timed("health", function()
                     registry.checkTimeouts()
                     pcall(registry.strandCheck, os.epoch("utc"))
+                    pcall(registry.savePositions, os.epoch("utc"))
                     jobQueue.checkGhosts()
                     checkOrphanedMiners()
                     registry.autoRefuelIdle()
