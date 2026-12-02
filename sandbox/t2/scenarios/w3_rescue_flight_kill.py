@@ -34,20 +34,32 @@ def _at_dock(t):
 def steps(ctx):
     t0 = now_iso()
     _w1.steps(ctx)
+    # THE STAGED TURTLE, BY NAME (w3-rescue-flight-kill-a): a stray in the world (node_178, booting v1.9.148 on its own)
+    # made "any STRANDED line" and "heard again" pass for a turtle nobody staged. W1's staging check names it:
+    # "... (183 at (211, 200, -2813))".
+    staged = None
+    for c in ctx.checks:
+        m = re.search(r"\((\d+) at \((-?\d+), (-?\d+), (-?\d+)\)\)", c.get("message", ""))
+        if c.get("message", "").startswith("a miner is in flight") and m:
+            staged = "node_" + m.group(1)
+            break
+    ctx.expect(staged is not None, "the staged miner is named by W1's staging (%s)" % staged)
+    if not staged:
+        return
 
     def since(needle):
         return [l for l in ctx.log_lines(needle) if l[:19] >= t0]
 
-    stranded = ctx.wait_until(lambda: since("STRANDED: "), 600)
-    ctx.expect(bool(stranded), "the server found a stranded turtle (%s)" % (stranded[0][-120:] if stranded else "nothing"))
-    rescue = ctx.wait_until(lambda: since("Rescue job_"), 600)
-    ctx.expect(bool(rescue), "and sent a rescue (%s)" % (rescue[0][-120:] if rescue else "nothing"))
+    stranded = ctx.wait_until(lambda: since("STRANDED: %s " % staged), 600)
+    ctx.expect(bool(stranded), "the server found %s stranded (%s)" % (staged, stranded[0][-120:] if stranded else "nothing"))
+    rescue = ctx.wait_until(lambda: [l for l in since("Rescue job_") if (" for %s" % staged) in l or ("," + staged) in l], 600)
+    ctx.expect(bool(rescue), "and sent a rescue for it (%s)" % (rescue[0][-120:] if rescue else "nothing"))
     rescuer = None
     if rescue:
         m = re.search(r"-> (node_\d+) for", rescue[0])
         rescuer = m.group(1) if m else None
-    heard = ctx.wait_until(lambda: since("heard again -- rescuer"), 1800)
-    ctx.expect(bool(heard), "the stranded turtle was heard again and its rescuer told (%s)" % (heard[0][-120:] if heard else "nothing"))
+    heard = ctx.wait_until(lambda: since("%s heard again -- rescuer" % staged), 1800)
+    ctx.expect(bool(heard), "%s was heard again and its rescuer told (%s)" % (staged, heard[0][-120:] if heard else "nothing"))
     if rescuer:
         home = ctx.wait_until(lambda: _at_dock((ctx.state().get("turtles") or {}).get(rescuer) or {}), 1800)
         t = (ctx.state().get("turtles") or {}).get(rescuer) or {}
