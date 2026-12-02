@@ -6,8 +6,9 @@ Minecraft process with NO SAVE (Control.server_crash). On code without the rescu
 (w1-flight-kill-crash-d). This runs W1's steps unchanged -- its staging checks and its recording -- and then expects the
 fleet rescue to bring it back:
 
-  CHECKS: the server logged a STRANDED line; it sent a rescue to a support; it heard a stranded turtle again and told
-  the rescuer it is done; the rescuer came home to a dock; no "rescue_failed".
+  CHECKS: the server logged a STRANDED line; it sent a rescue to a support; the rescuer came home to a dock; and EITHER
+  it heard the turtle again, told the rescuer it is done and no rescue failed, OR the turtle is gone from the SAVED world
+  (its docked siblings found there, as the control), the rescue ended in NEEDS HANDS and its job went back to the queue.
 
 Pin a commit with the rescue (w3-rescue) and master. --tickrate 20 (live speed). Start freeze_watch.py beside it.
 """
@@ -15,8 +16,11 @@ import datetime
 import importlib.util
 import os
 import re
+import subprocess
+import sys
 
 NAME = "w3_rescue_flight_kill"
+SCAN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scan_world_for_computer.py")
 _spec = importlib.util.spec_from_file_location("w1_flight_kill_ticket",
                                                os.path.join(os.path.dirname(os.path.abspath(__file__)), "w1_flight_kill_ticket.py"))
 _w1 = importlib.util.module_from_spec(_spec)
@@ -58,11 +62,40 @@ def steps(ctx):
     if rescue:
         m = re.search(r"-> (node_\d+) for", rescue[0])
         rescuer = m.group(1) if m else None
-    heard = ctx.wait_until(lambda: since("%s heard again -- rescuer" % staged), 1800)
-    ctx.expect(bool(heard), "%s was heard again and its rescuer told (%s)" % (staged, heard[0][-120:] if heard else "nothing"))
+    # TWO REAL OUTCOMES (2026-12-02). An unsaved kill deletes some flying turtles from the world: w1-wake-b's node_183 and
+    # replay-k's 269/449/461/487 are in no saved chunk, replay-k's four late ones are. Which one this is, the SAVED WORLD
+    # says -- never the rescue's own result, or a rescue that fails on a turtle that is there would pass.
+    def ended():
+        return since("%s heard again -- rescuer" % staged) or [l for l in since("NEEDS HANDS: %s" % staged) if "rescue_failed" in l]
+    ctx.wait_until(ended, 1800)
+    heard = since("%s heard again -- rescuer" % staged)
+    if heard:
+        ctx.note("OUTCOME: the turtle survived the kill and was rescued")
+        ctx.expect(True, "%s was heard again and its rescuer told (%s)" % (staged, heard[0][-120:]))
+        failed = since("rescue_failed")
+        ctx.expect(not failed, "no rescue failed (%d: %s)" % (len(failed), failed[0][-120:] if failed else ""))
+    else:
+        ctx.control.command("save-all flush")
+        ctx.wait_real(20)
+        others = [n.replace("node_", "") for n, x in (ctx.state().get("turtles") or {}).items()
+                  if n != staged and (x.get("role") or "").upper() == "MINER" and _at_dock(x)][:4]
+        ids = [staged.replace("node_", "")] + others
+        out = subprocess.run([sys.executable, "-X", "utf8", SCAN, ctx.control.world, ",".join(ids)],
+                             capture_output=True, text=True, timeout=1200).stdout
+        at = dict(re.findall(r"^ComputerId (\d+)\s+(.*)$", out, re.M))
+        for k in ids:
+            ctx.note("saved world: computer %s %s" % (k, at.get(k)))
+        # THE CONTROL: docked miners that are there must be found, or an absence means nothing.
+        found = [k for k in others if (at.get(k) or "").startswith("in ")]
+        ctx.expect(len(others) > 0 and len(found) == len(others), "the scan finds the docked miners that are there (%d of %d)" % (len(found), len(others)))
+        gone = (at.get(ids[0]) or "").startswith("NOT PRESENT")
+        ctx.note("OUTCOME: the kill DELETED the turtle from the world" if gone else "OUTCOME: the turtle is in the world and was never heard")
+        ctx.expect(gone, "%s was never heard, and is gone from the saved world (%s)" % (staged, at.get(ids[0])))
+        hands = [l for l in since("NEEDS HANDS: %s" % staged) if "rescue_failed" in l]
+        ctx.expect(bool(hands), "its rescue ended in NEEDS HANDS (%s)" % (hands[0][-120:] if hands else "nothing"))
+        back = [l for l in since("back to queue (from %s" % staged)]
+        ctx.expect(bool(back), "and its job went back to the queue (%s)" % (back[0][-120:] if back else "nothing"))
     if rescuer:
         home = ctx.wait_until(lambda: _at_dock((ctx.state().get("turtles") or {}).get(rescuer) or {}), 1800)
-        t = (ctx.state().get("turtles") or {}).get(rescuer) or {}
-        ctx.expect(bool(home), "the rescuer %s came home to its dock (%s,%s,%s)" % (rescuer, t.get("x"), t.get("y"), t.get("z")))
-    failed = since("rescue_failed")
-    ctx.expect(not failed, "no rescue failed (%d: %s)" % (len(failed), failed[0][-120:] if failed else ""))
+        x = (ctx.state().get("turtles") or {}).get(rescuer) or {}
+        ctx.expect(bool(home), "the rescuer %s came home to its dock (%s,%s,%s)" % (rescuer, x.get("x"), x.get("y"), x.get("z")))
