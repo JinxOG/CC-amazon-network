@@ -99,6 +99,51 @@ def fleet_lines(run):
     return n
 
 
+class Trigger:
+    """When to dump, kept separate from the polling so it can be tested without a server.
+
+    TWO SIGNALS, because the fleet's silence cannot speak for a server that never got far enough to have a fleet.
+    Until this existed the watcher only counted fleet log lines past a floor, so a server hung DURING STARTUP -- no
+    fleet lines at all, so forever below the floor -- was exactly the case it could not see, and the dump we most want
+    is the one from a hang we cannot otherwise explain.
+
+      fleet  the original: fleet lines past the floor, unchanged for `fleet_quiet` samples, java alive.
+      boot   before the fleet has said anything: console.log's SIZE unchanged for `boot_quiet` samples, java alive.
+
+    `boot_quiet` is deliberately the slacker of the two. A healthy start really does go quiet -- world generation and
+    mod loading both pause -- so a short window here would cry wolf on every run, which is worse than no check. The
+    fleet window stays where it was because three minutes of total fleet silence has never happened on a healthy run.
+    """
+
+    def __init__(self, floor, fleet_quiet, boot_quiet):
+        self.floor, self.fleet_quiet, self.boot_quiet = floor, fleet_quiet, boot_quiet
+        self.fleet_prev, self.fleet_same = -1, 0
+        self.console_prev, self.console_same = -1, 0
+
+    def sample(self, fleet, console, alive):
+        """Returns "fleet", "boot" or None. Call once per poll."""
+        started = fleet >= self.floor
+        self.fleet_same = self.fleet_same + 1 if (alive and started and fleet == self.fleet_prev) else 0
+        # Only while the fleet has NOT started: once it is talking, its silence is the better signal, and a server
+        # that has finished starting legitimately stops writing to console.log for long stretches.
+        self.console_same = self.console_same + 1 if (alive and not started and console == self.console_prev) else 0
+        self.fleet_prev, self.console_prev = fleet, console
+        if self.fleet_same >= self.fleet_quiet:
+            self.fleet_same = 0                                  # re-arm for a later freeze
+            return "fleet"
+        if self.console_same >= self.boot_quiet:
+            self.console_same = 0
+            return "boot"
+        return None
+
+
+def console_size(run):
+    try:
+        return os.path.getsize(os.path.join(run, "console.log"))
+    except OSError:
+        return -1
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("run_id")
@@ -107,18 +152,23 @@ def main():
     ap.add_argument("--max-dumps", type=int, default=3)
     ap.add_argument("--poll", type=float, default=30.0, help="seconds between checks")
     ap.add_argument("--floor", type=int, default=20,
-                    help="ignore silence until the fleet has logged at least this many lines")
+                    help="the fleet counts as started once it has logged this many lines")
+    ap.add_argument("--boot-quiet-min", type=float, default=6.0,
+                    help="minutes of console.log not growing, with java alive and the fleet not yet talking, before "
+                         "dumping a hung STARTUP; slacker than --quiet-min because a healthy start really does pause")
     a = ap.parse_args()
 
     run = runmod.run_dir(a.run_id)
     js = find_jstack()
-    print("freeze_watch: run=%s jstack=%s quiet=%.1f min poll=%.0fs"
-          % (run, js or "NOT FOUND", a.quiet_min, a.poll), flush=True)
+    print("freeze_watch: run=%s jstack=%s fleet-quiet=%.1f min boot-quiet=%.1f min poll=%.0fs"
+          % (run, js or "NOT FOUND", a.quiet_min, a.boot_quiet_min, a.poll), flush=True)
     if not js:
         print("freeze_watch: no jstack on this machine -- a freeze will be REPORTED but not dumped", flush=True)
 
-    need = max(1, int(round((a.quiet_min * 60) / a.poll)))
-    prev, same, dumps = -1, 0, 0
+    trig = Trigger(a.floor,
+                   max(1, int(round((a.quiet_min * 60) / a.poll))),
+                   max(1, int(round((a.boot_quiet_min * 60) / a.poll))))
+    dumps = 0
     while True:
         if os.path.exists(os.path.join(run, "report.md")):
             print("freeze_watch: report.md present, run finished; %d dump(s) taken" % dumps, flush=True)
@@ -126,15 +176,16 @@ def main():
         pid = server_pid(run)
         up = alive(pid)
         n = fleet_lines(run)
-        same = same + 1 if (n == prev and n >= a.floor and up) else 0
-        prev = n
+        why = trig.sample(n, console_size(run), up)
 
-        if same >= need and dumps < a.max_dumps:
+        if why and dumps < a.max_dumps:
             dumps += 1
             stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
             out = os.path.join(run, "jstack-stuck-%d.txt" % dumps)
-            msg = ("FROZEN: %d fleet lines unchanged for ~%.1f min, java pid %s alive, at %s"
-                   % (n, a.quiet_min, pid, stamp))
+            msg = (("FROZEN DURING STARTUP: console.log has not grown for ~%.1f min and the fleet has logged %d "
+                    "line(s), java pid %s alive, at %s" % (a.boot_quiet_min, n, pid, stamp)) if why == "boot" else
+                   ("FROZEN: %d fleet lines unchanged for ~%.1f min, java pid %s alive, at %s"
+                    % (n, a.quiet_min, pid, stamp)))
             print("freeze_watch: " + msg, flush=True)
             with open(out + ".meta", "w", encoding="utf8") as f:
                 f.write(msg + "\n")
@@ -152,7 +203,6 @@ def main():
                         print(text[start:start + 1200], flush=True)
                 except Exception as e:                           # noqa: BLE001
                     print("freeze_watch: jstack failed: %s" % e, flush=True)
-            same = 0                                             # re-arm for a later freeze
         time.sleep(a.poll)
 
 

@@ -575,6 +575,26 @@ class TimerClearedIsAFailure(unittest.TestCase):
         finally:
             shutil.rmtree(run, ignore_errors=True)
 
+    # The server's job timeouts on a silent turtle (W3, 2026-12-02: last lines only once the rescue holds a stranded turtle's job).
+    # Judged like the ATC sweep: a turtle heard again after its job was taken was alive, so the clock took a live turtle's job.
+    JOB_TIMEOUT_LINES = [
+        (10 * MIN, "server", "WARN", "Absent-turtle job job_0300: node_285 not online for >5min — requeueing"),
+        (12 * MIN, "node_285", "INFO", "[node_285][INFO] Registering (attempt 1)..."),     # alive: its job was taken by the clock
+        (20 * MIN, "server", "WARN", "Job job_0301 back to queue (from node_215: turtle_timeout)"),
+        (21 * MIN, "node_215", "INFO", "[node_215][INFO] loop baseline: healthy"),
+        (30 * MIN, "server", "WARN", "Job job_0302 back to queue (from node_299: turtle_timeout)"),  # never heard again: dead
+    ]
+
+    def test_a_job_timed_out_from_a_live_turtle_is_timer_cleared(self):
+        run = make_run(hours=1, extra_lines=self.JOB_TIMEOUT_LINES)
+        try:
+            rep = report.build_report(run)
+            got = sorted((c["kind"], c["node"]) for c in rep["timer_clears"])
+            self.assertEqual(got, [("absent_requeue", "node_285"), ("turtle_timeout", "node_215")], rep["timer_clears"])
+            self.assertEqual(rep["timer_evidence"]["dead_partners"], 1, "node_299 was never heard again: really gone")
+        finally:
+            shutil.rmtree(run, ignore_errors=True)
+
     def test_none_is_zero_with_its_evidence(self):
         run = make_run(hours=1)
         try:

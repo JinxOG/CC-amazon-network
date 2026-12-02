@@ -32,7 +32,12 @@ local tmp_n = 0
 function H.tmpdir()
   tmp_n = tmp_n + 1
   local base = (os.getenv("TEMP") or "/tmp"):gsub("\\", "/")
-  local dir = string.format("%s/sbx_%d_%d_%d", base, os.time(), math.floor(os.clock() * 1000000), tmp_n)
+  -- %.0f, NOT %d, for the clock part. This interpreter's %d refuses anything above 2^31-1 (measured: 2147483647
+  -- formats, 2147483648 is refused), and os.clock() * 1000000 crosses that at os.clock() = 2147 s -- 35.8 minutes.
+  -- So every test that made a tmpdir after the round had been running for 36 minutes threw
+  -- "bad argument #4 to 'format' (not a number in proper range)", and the full round could never come back clean:
+  -- 40 failures on 2026-12-02, all this one line, all of them passing when their files were run alone.
+  local dir = string.format("%s/sbx_%d_%.0f_%d", base, os.time(), math.floor(os.clock() * 1000000), tmp_n)
   if package.config:sub(1, 1) == "\\" then
     os.execute('mkdir "' .. dir:gsub("/", "\\") .. '" >nul 2>nul')
   else
