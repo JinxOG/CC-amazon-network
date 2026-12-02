@@ -3606,6 +3606,13 @@ function registry.loadPositions()
     if type(data) == "table" then state.lastKnown = data end
 end
 
+function registry.rescueHasJob(id)
+    for _, job in pairs(state.jobs) do
+        if job.assignedTo == id and (job.status == JOB_STATUS.ASSIGNED or job.status == JOB_STATUS.IN_PROGRESS) then return true end
+    end
+    return false
+end
+
 function registry.strandCheck(now)
     state.rescueList = state.rescueList or {}
     state.rescueOf = state.rescueOf or {}
@@ -3620,9 +3627,13 @@ function registry.strandCheck(now)
     end
     for id, t in pairs(known) do
         local p = t.position
+        -- Inside the base box only with no job: a remembered place is up to 30 s stale, and a turtle on a
+        -- job has a route out of the base whatever it says (sim w3_rescue_tunnel: a pair killed at
+        -- 250,60,-2728 was last saved on the leg along z -2813, inside the box). One really in the loaded
+        -- base would have been heard.
         if (t.role == proto.ROLE.MINER or t.role == proto.ROLE.DELIVERY or t.role == proto.ROLE.SUPPORT)
            and not state.rescueOf[id] and p and p.x and p.z
-           and not (p.x >= B[1] and p.x <= B[3] and p.z >= B[2] and p.z <= B[4])
+           and (not (p.x >= B[1] and p.x <= B[3] and p.z >= B[2] and p.z <= B[4]) or registry.rescueHasJob(id))
            and not (type(t.needsHands) == "string" and t.needsHands:find("^rescue_failed")) then
             local heardFrom = math.max(t.lastSeen or 0, state.startedAt or 0, (state.heardFromAt or {})[id] or 0)
             if now - heardFrom > registry.RESCUE_SILENT_MS then

@@ -82,9 +82,10 @@ return {
         assert_eq(n, 0, "no rescue a minute after a restart (" .. n .. ")")
     end,
 
-    ["a turtle in the base, or one still heard, is not rescued"] = function(assert_eq)
+    ["a turtle in the base with no job, or one still heard, is not rescued"] = function(assert_eq)
         local T, at, restore = server()
-        miner(T, "node_10", { x = 150, y = 200, z = -2800 }, 300, 544, -1664)     -- over the base box
+        T.state.registry["node_10"] = { id = "node_10", role = proto.ROLE.DELIVERY, status = proto.STATUS.IDLE, online = false,
+            fuel = 90000, lastSeen = NOW - 300000, position = { x = 154, y = 67, z = -2810 } }   -- on its dock: no route out
         miner(T, "node_11", { x = 552, y = 210, z = -2425 }, 30, 544, -1664)      -- heard 30 s ago
         support(T, "node_301", 0)
         T.registry.strandCheck(os.epoch("utc"))
@@ -202,6 +203,24 @@ return {
         local n = #assigns(T)
         restore()
         assert_eq(n, 0, "heard after the restart: no rescue (" .. n .. ")")
+    end,
+
+    -- Sim w3_rescue_tunnel (2026-12-01): a pair killed in the tunnel at 250,60,-2728 had last been saved (every 30 s) on the
+    -- leg along z -2813, inside the base box -- and was never found. A silent turtle with a job has a route out of
+    -- the base whatever its stale place says; one really in the loaded base would have been heard.
+    ["a silent turtle on a job is rescued even when its remembered place is inside the base"] = function(assert_eq)
+        local T, at, restore = server()
+        T.state.registry["node_34"] = { id = "node_34", role = proto.ROLE.DELIVERY, status = proto.STATUS.IDLE, online = false,
+            fuel = 90000, lastSeen = NOW - 300000, position = { x = 200, y = 60, z = -2813 } }
+        T.state.jobs["job_1"] = { id = "job_1", type = proto.JOB.DELIVER, status = "IN_PROGRESS", assignedTo = "node_34",
+            params = { destination = { x = 250, y = 67, z = -2700 } }, history = {}, updatedAt = NOW }
+        support(T, "node_301", 0)
+        T.registry.strandCheck(os.epoch("utc"))
+        local a = assigns(T)
+        restore()
+        assert_eq(#a, 1, "rescued (" .. #a .. ")")
+        local p = a[1] and a[1].payload.params or {}
+        assert_eq((p.toX or 0) .. "," .. (p.toZ or 0), "250,-2700", "along its route to its destination")
     end,
 
     ["a rescue that never hears its turtle raises NEEDS HANDS naming the place"] = function(assert_eq)

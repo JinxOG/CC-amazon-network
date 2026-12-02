@@ -2752,6 +2752,16 @@ local function tryMove(digFn, dir)
                 atc.send(proto.MSG.ATC_LEAVE, { sec = atcFrom })
                 if atcInto == nil then atc.steppedOut() end      -- out of the base: it says so a while
             end
+            -- MOVING BEFORE THE CONTROL LOOP RUNS, IT TELLS THE SERVER (sim w3_rescue_tunnel, 2026-12-01):
+            -- node_34, woken and flying home in boot recovery, said nothing for 130 s and was taken for
+            -- stranded. Every 20 s of wall clock, sharing the waits' clock (waitReporter).
+            if not _self.running then
+                local wall = os.epoch("utc")
+                if not _self.waitToldAt or wall - _self.waitToldAt >= 20000 then
+                    _self.waitToldAt = wall
+                    pcall(base.sendProgress, string.format("recovery_move: at %d,%d,%d", _self.pos.x, _self.pos.y, _self.pos.z))
+                end
+            end
             return true
         end
 

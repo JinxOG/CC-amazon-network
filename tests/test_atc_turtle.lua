@@ -422,6 +422,33 @@ return {
         assert_eq(reset, false, "and cleared for the next rescue")
     end,
 
+    -- Sim w3_rescue_tunnel: node_34, woken and flying home in boot recovery (before base.run), said nothing for 130 s
+    -- and was taken for stranded. A turtle moving before its control loop runs tells the server every 20 s, as a
+    -- waiting one does.
+    ["a turtle moving before the control loop runs tells the server every 20 s"] = function(assert_eq)
+        local c = stub.install({ pos = { x = 0, y = 70, z = 0, facing = 0 } })
+        gps = { locate = function() return c.pos.x, c.pos.y, c.pos.z end }
+        package.loaded["turtle_base"] = nil
+        package.loaded["geofence"] = nil
+        local base = require("turtle_base")
+        local sent = {}
+        peripheral.find = function()
+            return { transmit = function(ch, rr, body) sent[#sent + 1] = tostring(body) end,
+                     open = function() end, isOpen = function() return true end, close = function() end }
+        end
+        base.recoverModem()
+        base.setRunningForTest(false)
+        local savedEpoch, savedSleep = os.epoch, sleep
+        local clock = 9000000
+        os.epoch = function() return clock end
+        sleep = function() end
+        for i = 1, 30 do clock = clock + 3000; base.move.forward() end
+        os.epoch, sleep = savedEpoch, savedSleep
+        local n = 0
+        for _, b in ipairs(sent) do if b:find("recovery_move: ", 1, true) and b:find("STATUS_UPDATE", 1, true) then n = n + 1 end end
+        assert_eq(n >= 4, true, "told every 20 s while moving (" .. n .. " in 90 s)")
+    end,
+
     ["a turtle not told PARK moves"] = function(assert_eq)
         local base = fresh()
         local proto = require("protocol")
