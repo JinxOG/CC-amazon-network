@@ -834,7 +834,7 @@ def region(run, chunks):
 CRASH = 30 * MIN        # restart_burst5 starts here; its five restarts are done 8 min later
 
 
-def loss_run(gone_at, ids_saved, hours=2, extra_lines=(), fault="restart_burst5", args=None, back_at=None):
+def loss_run(gone_at, ids_saved, hours=2, extra_lines=(), fault="restart_burst5", args=None, back_at=None, at=None):
     """A run whose one fault is at CRASH. gone_at: {node number: when it was last heard} (back_at: heard again from then).
     ids_saved: the chunks of the saved world, or None for no world."""
     def turtles_at(t):
@@ -844,6 +844,8 @@ def loss_run(gone_at, ids_saved, hours=2, extra_lines=(), fault="restart_burst5"
             out["node_%d" % n] = {"x": 300 + (t // MIN if heard else 0), "y": 210, "z": -2800 + n, "status": "WORKING",
                                   "phase": "TRAVELLING", "dockX": 171, "dockZ": -2806, "lastSeen": T0 + min(t, last),
                                   "online": heard, "role": "MINER"}
+            if at and t > last:
+                out["node_%d" % n].update(x=at[0], y=at[1], z=at[2])
         return out
     lines = list(extra_lines)
     for n, last in gone_at.items():
@@ -957,6 +959,8 @@ class SavedWorldLosses(unittest.TestCase):
         rep = self.rep({7: 29 * MIN}, [[5, 7]], extra_lines=self.JOB)
         self.assertEqual((rep["verdicts"]["node_7"], rep["not_recovered"]), ("decommissioned", ["node_7"]))
         self.assertEqual(rep["losses"]["asleep"][0]["job_ok"], False)
+        other = self.rep({7: 29 * MIN}, [[5, 7]], extra_lines=self.JOB + [(80 * MIN, "server", "INFO", "Job complete: job_0999")])
+        self.assertEqual(other["losses"]["asleep"][0]["job_ok"], False, "another job's end is not its job's")
         self.assertTrue(any("job_0301" in r for a in rep["turtles"] for r in a["reasons"]))
 
     def test_asleep_at_any_other_time_is_judged_as_before(self):
@@ -965,6 +969,7 @@ class SavedWorldLosses(unittest.TestCase):
 
     def test_a_supports_job_is_the_delivery_it_was_with(self):
         pair = [(10 * MIN, "server", "INFO", "Dispatched job_0401 [DELIVER] -> node_8, job_0402 -> node_7"),
+                (11 * MIN, "server", "INFO", "Job job_0402 accepted by node_7"),
                 (70 * MIN, "server", "INFO", "Job complete: job_0401")]
         rep = self.rep({7: 29 * MIN}, [[5, 7]], extra_lines=pair)
         self.assertEqual((rep["losses"]["asleep"][0]["job"], rep["losses"]["asleep"][0]["job_ok"]), ("job_0401", True))
@@ -982,8 +987,11 @@ class SavedWorldLosses(unittest.TestCase):
         self.assertEqual(len(heard["timer_clears"]), 2)
 
     def test_a_deleted_turtle_is_in_no_jam(self):
-        rep = self.rep({n: 29 * MIN for n in (7, 8, 9)}, [[5]])
-        self.assertEqual((rep["jams"], rep["stuck_at_end"]), ([], 0))
+        for saved in ([[5]], [[5, 7, 8, 9]]):                    # deleted, or asleep with no job: stood in the base to the end
+            rep = self.rep({n: 29 * MIN for n in (7, 8, 9)}, saved, at=OFF)
+            self.assertEqual((rep["jams"], rep["stuck_at_end"]), ([], 0))
+        alive = self.rep({n: 20 * MIN for n in (7, 8, 9)}, [[5, 7, 8, 9]], at=OFF)      # the control: silent at no crash IS a jam
+        self.assertEqual(len(alive["jams"]), 1)
 
 
 if __name__ == "__main__":

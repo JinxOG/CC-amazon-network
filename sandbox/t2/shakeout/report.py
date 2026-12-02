@@ -1457,7 +1457,7 @@ def build_report(run_dir, expected=None):
                           "why": [str(r.get("error"))[:200]], "lines": [], "seed": seed, "schedule": R["schedule_path"],
                           "faults_near": [], "at": r.get("wall_ms")})
 
-    stuck_end = sum(1 for a in fd["all"].values() if a["verdict"] not in CRASH_VERDICTS and any(e["open"] for e in a["episodes"]))
+    stuck_end = sum(1 for a in fd["all"].values() if any(e["open"] for e in a["episodes"]))
     gone_end = sum(1 for a in fd["all"].values() if (a["gone"]["silent_ms"] or 0) > GONE_MS)
     hands_end = sum(1 for a in fd["all"].values() if a["needs_hands"] and a["verdict"] not in ("expected_hands", "duplicate_id") + CRASH_VERDICTS)
     stranded, rescued, rescue_failed = set(), set(), set()
