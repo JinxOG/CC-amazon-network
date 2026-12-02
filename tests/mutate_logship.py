@@ -1998,7 +1998,12 @@ MUTANTS = [
        '    -- for a second reboot must not hold it mid-air waiting for permission.\n    base.setAutonomousReturn(true)\n    local docked, dockErr = nil, nil\n')], K_DOCKED),
 
     ('a stranded miner flies home over a standing loader', 'ore_turtle.lua',
-     [('    if loader_state.hasPlaced() then return end\n    if base.isInsideBuilding(base.getPos()) then return end\n    base.waitForPositionFix("rebooted outside', '    if base.isInsideBuilding(base.getPos()) then return end\n    base.waitForPositionFix("rebooted outside')], K_HOME),
+     # RE-ANCHORED 2026-12-02. 1.9.174 replaced the isInsideBuilding guard this leaned on with isHomeOnFloor, so the
+     # old anchor matched nothing and the mutant reported MALFORMED -- which is explicitly not a pass. W3 spotted it
+     # and re-anchored the same way on their branch, on the hasPlaced line above the "ON THE FLOOR" comment, so the
+     # two agree at merge. The mutant still does the same thing: drop the standing-loader guard.
+     [('    if loader_state.hasPlaced() then return end\n    -- ON THE FLOOR, not merely',
+       '    -- ON THE FLOOR, not merely')], K_HOME),
 
     ('a facing lost mid-detection is assumed again', 'turtle_base.lua',
      [('        logWarn("GPS lost during facing detection. Facing UNKNOWN; not moving on a guess.")\n        _self.facingKnown = false\n        return false\n', '        _self.facingKnown = true\n        return true\n')], K_FACE),
