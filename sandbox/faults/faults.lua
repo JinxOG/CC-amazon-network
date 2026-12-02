@@ -81,6 +81,44 @@ function Sim:world_restart(t, opts)
   end)
 end
 
+-- AN UNSAVED KILL (T2 w1-flight-kill-crash-d, 2026-12-01; replay-k, payload-i). A hard kill with no save
+-- loses every MOVING chunky turtle's ticket -- a miner flying a sky lane holds one, and it does not come
+-- back -- while a placed loader's does (replay-k: the miners beside their own loaders resumed at once).
+-- After the restart a computer whose chunk is no longer loaded does not run: it stays off until
+-- something loads its chunk again (chunks_loaded boots it then: comp.frozen). world_restart, by
+-- contrast, reboots every computer wherever it stands.
+function Sim:world_kill_unsaved(t, opts)
+  opts = opts or {}
+  local gps_delay = opts.gps_delay or 0
+  record(self, t, "world_kill_unsaved", opts)
+  at(self, t, function()
+    local sched = self.sched
+    local L = sched.loading
+    if L then
+      for identity, tk in pairs(L.tickets) do
+        if tk.owner and tk.owner.role ~= "loader" then L.tickets[identity] = nil end
+      end
+    end
+    for _, c in ipairs(sched.computers) do
+      if c.state ~= "off" then
+        c:shutdown()
+        local gen = c.gen
+        local delay = (c.kind == "gps_host") and gps_delay or Computer.REBOOT_MS
+        sched:after(delay, function()
+          if c.gen ~= gen then return end
+          local p = c.pos
+          if L and p and p.x and not L:is_loaded(math.floor(p.x / 16), math.floor(p.z / 16)) then
+            c.frozen = true
+            sched:trace(c.name .. " stranded by the unsaved kill in chunk " .. math.floor(p.x / 16) .. "," .. math.floor(p.z / 16))
+          else
+            c:boot()
+          end
+        end)
+      end
+    end
+  end)
+end
+
 -- The server's computation costs `factor` times more virtual time.
 function Sim:server_lag(t, dur, factor)
   record(self, t, "server_lag", "dur=" .. dur, "factor=" .. factor)
@@ -192,7 +230,7 @@ function Sim:event_queue_flood(t, node, n)
   end)
 end
 
-Faults.NAMES = { "server_crash", "world_restart", "server_lag", "tps_drop", "radio_loss", "radio_latency", "gps_down",
+Faults.NAMES = { "server_crash", "world_restart", "world_kill_unsaved", "server_lag", "tps_drop", "radio_loss", "radio_latency", "gps_down",
   "rs_stall", "rs_offline", "turtle_reboot", "chunk_unload", "disk_full", "bridge_down", "bridge_slow", "remove_item",
   "event_queue_flood" }
 

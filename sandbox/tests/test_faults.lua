@@ -88,6 +88,34 @@ TESTS.world_restart = function(t)
   t.eq(late, "waiting", "and comes back late")
 end
 
+-- An unsaved kill strands a chunky turtle flying away from any loader (T2 crash-d, replay-k); a turtle beside a
+-- placed loader, and everything in the base, runs again; the stranded one boots when a chunky turtle comes into
+-- its chunk (the fleet rescue).
+TESTS.world_kill_unsaved = function(t)
+  local CHUNKY = "advancedperipherals:chunk_controller"
+  local sim = mini()
+  local L = sim.sched.loading
+  local server = add(sim, { id = 1, kind = "computer", role = "server", pos = { x = 0, y = 64, z = 0 } }, COUNT_BOOTS .. "sleep(100000)")
+  local flyer = add(sim, { id = 2, kind = "turtle", role = "miner", pos = { x = 1000, y = 210, z = 0 },
+    turtle = { equipped = { left = CHUNKY } } }, COUNT_BOOTS .. "sleep(100000)")
+  local loader = add(sim, { id = 3, kind = "turtle", role = "loader", pos = { x = 2000, y = 185, z = 0 },
+    turtle = { equipped = { left = CHUNKY } } }, COUNT_BOOTS .. "sleep(100000)")
+  local beside = add(sim, { id = 4, kind = "turtle", role = "miner", pos = { x = 2001, y = 185, z = 0 } }, COUNT_BOOTS .. "sleep(100000)")
+  L:update_pos(flyer); L:update_pos(loader)
+  boot_all(sim)
+  sim:world_kill_unsaved(2000)
+  sim:run_for(30000)
+  t.eq(#lines(server), 2, "the server runs again")
+  t.eq(#lines(beside), 2, "a turtle beside a placed loader runs again")
+  t.eq(#lines(flyer), 1, "a flyer away from any loader is stranded")
+  t.eq(flyer.state, "off", "and stays off")
+  local rescuer = add(sim, { id = 5, kind = "turtle", role = "support", pos = { x = 1001, y = 212, z = 0 },
+    turtle = { equipped = { left = CHUNKY } } }, "sleep(100000)")
+  L:update_pos(rescuer)
+  sim:run_for(10000)
+  t.eq(#lines(flyer), 2, "and boots when a chunky turtle comes into its chunk")
+end
+
 TESTS.server_lag = function(t)
   local PROG = [[ sleep(2); local a = os.epoch("utc"); for i = 1, 500000 do end; print(os.epoch("utc") - a) ]]
   local function run(fault)
