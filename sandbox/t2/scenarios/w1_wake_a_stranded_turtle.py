@@ -44,6 +44,9 @@ NAME = "w1_wake_a_stranded_turtle"
 
 ZONE = {"x1": 1920, "z1": -2624, "x2": 1920, "z2": -2624, "minerCount": 1}
 LANE_Y = 200
+# Far enough east that the staging is clear of the base AND of the x 224-239 chunk column that does not tick in
+# this world. replay-k's four frozen miners were at x 353-552, so this is also the representative ground.
+MIN_EAST_X = float(os.environ.get("W1_WAKE_MIN_X") or 400)
 # How long to wait, in game seconds, before the forceload. 0 = arm 1 (soon). Set it for arm 2 (a long gap).
 WAKE_GAP_S = float(os.environ.get("W1_WAKE_GAP_S") or 0)
 # How long to watch after the chunk is loaded before calling it a no.
@@ -73,6 +76,13 @@ def steps(ctx):
             if not (row and row.get("pos") and row["pos"][1] >= LANE_Y and row.get("on")):
                 continue
             px, _, pz = row["pos"]
+            # WELL CLEAR OF THE BASE, not merely off it. w1-wake-a staged at x 244, which is chunk 15 -- next door to
+            # the chunk column at x 224-239 that does not tick in this world, the one turtles freeze at and that T2
+            # runs have to forceload. Staging a wake-up test on ground whose neighbours are known not to tick invites
+            # a reading about the test world rather than the game. It is also unrepresentative: the four miners this
+            # whole card came from froze at x 353-552, out on the lane.
+            if px < MIN_EAST_X:
+                continue
             if others_holding(cid, px, pz, loaders):
                 continue
             flyer["id"], flyer["pos"] = cid, row["pos"]
@@ -140,10 +150,30 @@ def steps(ctx):
              % ((cx - 2) * 16, (cz - 2) * 16, (cx + 2) * 16, (cz + 2) * 16, cx - 2, cz - 2, cx + 2, cz + 2,
                 c.command("forceload add %d %d %d %d"
                           % ((cx - 2) * 16, (cz - 2) * 16, (cx + 2) * 16 + 15, (cz + 2) * 16 + 15)).strip()[:100]))
-    now_loaded = "passed" in c.command("execute if loaded %d %d %d" % (x, y, z)).lower()
+    # WAIT FOR IT. `forceload add` only MARKS the chunks; the server loads them over following ticks, and
+    # `execute if loaded` asks whether the chunk is loaded AND ticking. Run w1-wake-a checked immediately, got False
+    # from a forceload whose own reply said "Marked ... to be force loaded", and the guard correctly refused to
+    # measure a wake-up that had never been offered a loaded chunk. That refusal was the run working as intended; the
+    # missing wait was the bug.
+    now_loaded = False
+    for attempt in range(12):
+        now_loaded = "passed" in c.command("execute if loaded %d %d %d" % (x, y, z)).lower()
+        if now_loaded:
+            ctx.note("the chunk reported loaded %d s after the forceload" % (attempt * 5))
+            break
+        time.sleep(5)
+    if not now_loaded:
+        # Say which of the two it is, rather than leaving a bare False. `forceload query` answers whether the mark is
+        # even there, which separates "the server refused the mark" from "the mark is there and the chunk still is
+        # not ticking" -- and the second is the known dead-column shape in this world.
+        ctx.note("forceload query at the position: %s" % c.command("forceload query %d %d" % (x, z)).strip()[:160])
+        try:
+            ctx.note("chunk status: %s" % c.t2("chunk status"))
+        except Exception as e:                           # noqa: BLE001
+            ctx.note("chunk status unavailable: %s" % e)
     ctx.expect(now_loaded,
-               "the forceload actually loaded the chunk it was in at the kill (%s) -- a wake-up that was never "
-               "offered a loaded chunk is not a reading about waking" % now_loaded)
+               "the forceload actually loaded the chunk it was in at the kill (%s, after up to 60 s of waiting) -- a "
+               "wake-up that was never offered a loaded chunk is not a reading about waking" % now_loaded)
     if not now_loaded:
         return
 
