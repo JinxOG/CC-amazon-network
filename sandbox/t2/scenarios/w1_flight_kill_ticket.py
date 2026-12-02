@@ -221,16 +221,35 @@ def steps(ctx):
                "the server came back and answered rcon -- without that, nothing below is a reading about the turtle")
     if back is None:
         return
+
+    # ---- THE CHUNK QUESTION, ASKED AT ONCE, BEFORE THE TURTLE CAN MOVE ----
+    #
+    # This used to be read after SETTLE_GAME_S, and on the clean-restart arm that is long enough for a recovered
+    # miner to fly home. Run w1-recovery-proof-a then compared the chunk at the turtle's OLD position against the
+    # turtle's LIVE state and called it "CONTRADICTORY: computer running while the game says its chunk is not
+    # loaded". Nothing was contradictory: the turtle had come back, flown the sky lane and DOCKED, so the chunk it
+    # was killed in had quite properly unloaded behind it. The position in that same note was 167,67,-2806 -- its
+    # dock. The run had proved both releases and its own bookkeeping hid it.
+    #
+    # So the ticket question is asked immediately, where "its chunk" still means where it was killed, and the
+    # recovery question is asked after the settle, below.
+    loaded_after = "passed" in c.command("execute if loaded %d %d %d" % (x, y, z)).lower()
+    row_at_once = c.computers().get(cid) or {}
+    running_after = bool(row_at_once.get("on"))
+    ctx.note("the instant the server answered: chunk %d,%d loaded=%s, computer in the dump=%s, running=%s"
+             % (x >> 4, z >> 4, loaded_after, row_at_once or None, running_after))
+
     ctx.wait_game(SETTLE_GAME_S)
 
-    # ---- what came back ----
-    loaded_after = "passed" in c.command("execute if loaded %d %d %d" % (x, y, z)).lower()
+    # ---- and what it did with itself afterwards ----
     dump_after = c.computers()
     row = dump_after.get(cid) or {}
-    running_after = bool(row.get("on"))
     pos_after = row.get("pos")
     ticket_after = cid in {int(l.get("computer")) for l in c.chunk_loaders()}
     booted = len([l for l in ctx.log_lines("node_%d" % cid) if "booting ===" in l])
+    # CAME BACK AT ALL is a question about the TURTLE, not about the chunk it left. Gating the recovery checks on
+    # "its old chunk is still loaded" made a successful fly-home read as "the turtle did not come back".
+    came_back = bool(row.get("on")) or running_after or booted > 0
 
     ctx.note("after the restart: chunk loaded=%s, computer running=%s, position=%s, holds a ticket=%s, boot lines=%d"
              % (loaded_after, running_after, pos_after, ticket_after, booted))
@@ -281,8 +300,9 @@ def steps(ctx):
     #
     # Anchored on the turtle having come back at all, so a run where nothing returned reports INCONCLUSIVE rather
     # than passing on an empty window.
-    if not (loaded_after and running_after):
-        ctx.note("INCONCLUSIVE for the recovery: the turtle did not come back, so there was nothing to watch come home")
+    if not came_back:
+        ctx.note("INCONCLUSIVE for the recovery: the turtle never came back at all (no boot line, not in the dump), "
+                 "so there was nothing to watch come home")
         return
 
     dock = None
