@@ -503,6 +503,8 @@ SKY_DOCK   = "a stuck turtle in the sky above its own dock does not tell the ser
 # still reaches the outside-the-building branch, so that test stayed green and the mutant SURVIVED. The damage
 # only shows for a turtle holding a stuck_no_fix report, whose "docked" releases the server's hold.
 SKY_RECALL = "a recall to a sky turtle over the base uses the floor-aware check (SOURCE-ONLY, weaker)"
+SKY_READY  = "a turtle whose boot did not end on its dock reports RETURNING, not Ready"
+SKY_ABOVE  = "a turtle in the sky directly above its own dock is also held back"
 
 MUTANTS = [
     # ── The per-ore pick (replaces mineOreList's table.sort) ────────────────
@@ -2662,6 +2664,19 @@ MUTANTS = [
     ("the recall's route choice goes back to the half-space check", "turtle_base.lua",
      [('                local insideBuilding = base.isHomeOnFloor(_self.pos)',
        '                local insideBuilding = base.isInsideBuilding(_self.pos)')], SKY_RECALL),
+
+    ("the end of boot calls itself home whatever happened", "turtle_base.lua",
+     [('''    local home = _self.dock ~= nil
+        and p.y == CFG.FLOOR_Y and p.x == _self.dock.x and p.z == _self.dock.z''',
+       '    local home = true')], SKY_READY),
+
+    ("'am I home' stops checking the height", "turtle_base.lua",
+     [('        and p.y == CFG.FLOOR_Y and p.x == _self.dock.x and p.z == _self.dock.z',
+       '        and p.x == _self.dock.x and p.z == _self.dock.z')], SKY_ABOVE),
+
+    ("a turtle off its dock is called IDLE instead of RETURNING", "turtle_base.lua",
+     [('        base.setStatus(proto.STATUS.RETURNING)',
+       '        base.setStatus(proto.STATUS.IDLE)')], SKY_READY),
 ]
 
 # Deliberately NOT in the list above, recorded so nobody adds it back and reads
