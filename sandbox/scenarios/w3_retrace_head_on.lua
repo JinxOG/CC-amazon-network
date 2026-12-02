@@ -76,6 +76,12 @@ return {
     sim:run_until(function() return where ~= nil end, 30 * 60000)
     sim:expect(where ~= nil, s .. " rebooted out near the destination at " .. tostring(where))
     if not where then return end
+    -- A rebooted support stays with its delivery since 2026-12-02 (base.bootEscort), so the walk home alone needs the
+    -- one word that still sends it home: its delivery went on without it. Said as it boots (it registers at about 3 s).
+    for _ = 1, 25 do
+      sim:run_for(200)
+      pcall(function() sim:eval(d, 'peripheral.find("modem").transmit(5, 5, require("protocol").encode("PARTNER_LEFT", "' .. d .. '", "' .. s .. '", {}))') end)
+    end
     local back = sim:run_until(function() return mine(retracing, s) ~= nil end, 20 * 60000)
     sim:expect(back, s .. " walked back the way it came (" .. tostring((mine(retracing, s) or "it did not"):sub(-90)) .. ")")
     if not back then return end

@@ -56,7 +56,7 @@ local function bootAt(pos, world, opts)
                  open = function() end, isOpen = function() return true end, close = function() end }
     end
     base.recoverModem()
-    base.setRoleForTest(proto.ROLE.DELIVERY)
+    base.setRoleForTest(opts.role or proto.ROLE.DELIVERY)
     base.setDockForTest(dock)
     base.setBootGuardForTest(true)
     local r = { base = base, c = c, sent = sent }
@@ -72,7 +72,8 @@ local function bootAt(pos, world, opts)
             moves = moves + 1
             if moves == 1 and not r.atFirstMove then
                 r.atFirstMove = { recovering = r.said("recovering"),
-                                  ledgerEmpty = base.ledger.get("fuel_chest") == nil }
+                                  ledgerEmpty = base.ledger.get("fuel_chest") == nil,
+                                  partner = base.getPartnerId() }
                 if not opts.letMove then error("test: stopped at the first move", 0) end
             end
             if moves > 2000 then error("runaway", 0) end
@@ -649,9 +650,11 @@ return {
     -- Recovery layer release 3: every role, rebooted outside the base, says it
     -- is recovering and recovers its ledger -- from base.homeAfterBoot, the one
     -- place they all pass -- before the first step toward home.
+    -- A SUPPORT since 2026-12-02: a delivery woken alone out there no longer sets off at all (below).
     ["a turtle rebooted outside the base says it is recovering and recovers its ledger before it moves"] =
     function(assert_eq)
-        local r = bootAt({ x = 500, y = 80, z = 500 }, { [ "500,81,500" ] = "enderstorage:ender_chest" })
+        local r = bootAt({ x = 500, y = 80, z = 500 }, { [ "500,81,500" ] = "enderstorage:ender_chest" },
+            { role = require("protocol").ROLE.SUPPORT })
         r.base.ledger.record("fuel_chest", { x = 500, y = 81, z = 500, face = "up",
                                              turtleAt = { x = 500, y = 80, z = 500 } })
         pcall(r.base.homeAfterBoot)
@@ -661,6 +664,38 @@ return {
         -- CHEST_SLOT is still the default 16 here: base.init, which moves it to 15
         -- for delivery, is not run.
         assert_eq(r.c.inv[16] and r.c.inv[16].name, "enderstorage:ender_chest")
+    end,
+
+    -- THE RESCUER IS ITS NEW SUPPORT (the Head Engineer's ruling, 2026-12-02). A delivery has no chunk loader of its
+    -- own: sim w3_retrace_long_walk (OTHER) woke node_34 alone, it walked 6-13 blocks and froze again, 10 times in 43
+    -- min. Woken alone outside the loaded base it holds still and says so, until the server names it a partner.
+    ["a delivery woken alone outside the base holds still and says it is alone"] =
+    function(assert_eq)
+        local r = bootAt({ x = 500, y = 60, z = 500 }, {})
+        pcall(r.base.homeAfterBoot)                 -- no partner comes: the stub runs out of events while it waits
+        assert_eq(r.atFirstMove, nil, "it never moved")
+        assert_eq(r.said("recovering"), true, "it said it is recovering")
+        assert_eq(r.said("alone: at 500,60,500"), true, "and that it is alone, where")
+    end,
+
+    ["a delivery woken alone goes home once the server names it a partner, with that partner"] =
+    function(assert_eq)
+        local r = bootAt({ x = 500, y = 60, z = 500 }, {})
+        local proto = require("protocol")
+        r.base.setIdForTest("node_34")
+        os.queueEvent("modem_message", "top", 1, 1,
+            proto.encode(proto.MSG.RESCUE_PAIR, "server", "node_34", { partnerId = "node_57", jobId = "job_9" }), 5)
+        pcall(r.base.homeAfterBoot)
+        assert_eq(r.atFirstMove ~= nil, true, "it set off for home")
+        assert_eq(r.atFirstMove and r.atFirstMove.partner, "node_57", "with its rescuer as its partner")
+    end,
+
+    ["a delivery rebooted inside the loaded base goes home alone as before"] =
+    function(assert_eq)
+        local r = bootAt({ x = 180, y = 60, z = -2813 }, {})    -- the departures' tunnel under the base
+        pcall(r.base.homeAfterBoot)
+        assert_eq(r.atFirstMove ~= nil, true, "it set off for home")
+        assert_eq(r.said("alone:"), false, "without waiting for a partner")
     end,
 
     ["a turtle inside the base but off its dock does not say it is recovering"] =

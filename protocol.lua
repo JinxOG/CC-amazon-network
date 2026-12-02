@@ -74,6 +74,7 @@ proto.MSG = {
     PARK           = "PARK",            -- server → turtle: another turtle shares your id -- stay where you are (duplicate_id)
     ATC_BAN        = "ATC_BAN",         -- server → ATC: drop this id's bookings and refuse it new ones (duplicate_id)
     RESCUE_DONE    = "RESCUE_DONE",     -- server -> rescuer: every turtle it came for is heard again -- go home
+    RESCUE_PAIR    = "RESCUE_PAIR",     -- server -> a delivery woken alone, and its rescuer: you are each other's partner (partnerId, jobId)
     UNPARK         = "UNPARK",          -- server → turtle: the duplicate is seen to (its hold released) -- move again
     ATC_UNBAN      = "ATC_UNBAN",       -- server → ATC: take this id again (its duplicate_id hold released)   -- server → turtle: your JOB_COMPLETE for this job is here (stop repeating it)
 

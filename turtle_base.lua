@@ -643,6 +643,9 @@ local function firstSight(msg)
     -- THE FLEET RESCUE: every turtle this rescuer came for is heard again (the server's RESCUE_DONE).
     -- Noted here, where every message passes, for the rescue job to read between its steps.
     if msg.type == proto.MSG.RESCUE_DONE and msg.from == "server" then _self.rescueDone = true end
+    -- A delivery woken alone and its rescuer are named each other's partner (base.awaitPartnerAlone, rescueJob).
+    if msg.type == proto.MSG.RESCUE_PAIR and msg.from == "server" and type(msg.payload) == "table"
+       and msg.payload.partnerId then _self.rescuePair = msg.payload end
     if msg.type == proto.MSG.UNPARK and msg.from == "server" and _self.parked then
         _self.parked = false
         logInfo("UNPARKED: my duplicate is seen to -- moving again")
@@ -708,6 +711,41 @@ end
 base._napHeeding = napHeeding
 function base.isParkedForTest() return _self.parked == true end
 function base.rescueDone()      return _self.rescueDone == true end
+function base.rescuePair()      return _self.rescuePair end
+function base.resetRescuePair() _self.rescuePair = nil end
+
+-- The base's always-loaded ground (the server's registry.BASE_BOX; chunkprobe-a): x1, z1, x2, z2.
+base.LOADED_BASE = { 112, -2848, 207, -2769 }
+function base.inLoadedBase(p)
+    local B = base.LOADED_BASE
+    return p ~= nil and p.x >= B[1] and p.x <= B[3] and p.z >= B[2] and p.z <= B[4]
+end
+
+-- WOKEN ALONE, A DELIVERY HOLDS STILL (the Head Engineer's ruling, 2026-12-02). It has no chunk loader of its own:
+-- its support is the pair's (chunky radius 0). Sim w3_retrace_long_walk (OTHER, 20261201-183330): node_34, woken
+-- by a rescue, set off home alone, walked 6-13 blocks into ground nothing loaded and froze again -- 10 rescues in
+-- 43 min. So outside the loaded base, with no partner, it does not move: it says where it is ("alone:", every
+-- 20 s) until the server names it a partner -- its rescuer -- and then comes home as a pair, under every pair rule.
+local ALONE_WAIT = { [proto.MSG.RESCUE_PAIR] = true }
+function base.awaitPartnerAlone()
+    local p = _self.pos
+    logWarn(string.format("Woken alone at %d,%d,%d with no partner -- holding still until one comes", p.x, p.y, p.z))
+    local said = nil
+    while not _self.rescuePair do
+        local now = os.epoch("utc")
+        if said == nil or now - said >= 20000 then
+            said = now
+            pcall(base.sendProgress, string.format("alone: at %d,%d,%d -- holding still for a partner", p.x, p.y, p.z))
+        end
+        local m = base.receive(5, ALONE_WAIT)
+        if m and m.from == "server" and type(m.payload) == "table" and m.payload.partnerId then _self.rescuePair = m.payload end
+    end
+    local pr = _self.rescuePair
+    _self.rescuePair = nil
+    base.setPartnerId(pr.partnerId, pr.jobId)
+    logInfo(string.format("Paired with %s (%s) -- going home together", tostring(pr.partnerId), tostring(pr.jobId)))
+    return pr.partnerId
+end
 function base.resetRescueDone() _self.rescueDone = nil end
 base._recentCount  = function() return #_recentKeys end
 base._RECENT_MAX   = RECENT_MAX
@@ -4861,6 +4899,7 @@ local function register(maxAttempts)
                     _self.dock.bay, _self.dock.row,
                     _self.dock.x, _self.dock.y, _self.dock.z))
             end
+            _self.escort = type(reply.payload.escort) == "table" and reply.payload.escort or nil
             if _self.serverDown then
                 local p = _self.pos
                 logInfo(string.format(
@@ -5546,10 +5585,28 @@ function base.homeAfterBoot()
                 logInfo(string.format(
                     "Mining support rebooted at altitude %d,%d,%d — deferring return to job handler",
                     p.x, p.y, p.z))
+            elseif _self.role == proto.ROLE.DELIVERY and not base.inLoadedBase(p) then
+                -- NEVER ON ALONE OUTSIDE LOADED GROUND (base.awaitPartnerAlone): home as a pair with its rescuer.
+                base.awaitPartnerAlone()
+                logInfo(string.format(
+                    "Rebooted outside building at %d,%d,%d — returning via arrivals hole with %s",
+                    p.x, p.y, p.z, tostring(base.getPartnerId())))
+                base.setFollowGate(true)
+                base.returnToDock()
+                base.setFollowGate(false)
+                base.setPartnerId(nil)
             else
+                -- A SUPPORT FIRST HEARS FROM THE DELIVERY IT WAS WITH (support_turtle's bootEscort): that rebooted too,
+                -- they come home together.
+                local e = _self.escort
+                _self.escort = nil
+                if _self.role == proto.ROLE.SUPPORT and e and base.bootEscort then
+                    local eok, eerr = pcall(base.bootEscort, e)
+                    if not eok then logWarn("Waiting for my delivery failed: " .. tostring(eerr)) end
+                end
                 logInfo(string.format(
                     "Rebooted outside building at %d,%d,%d — returning via arrivals hole",
-                    p.x, p.y, p.z))
+                    _self.pos.x, _self.pos.y, _self.pos.z))
                 base.returnToDock()
             end
         end

@@ -104,10 +104,13 @@ return {
             .. "the only record of the jam was the failed job")
     end,
 
+    -- OVER_BASE is two blocks outside the always-loaded box (x 207): there a delivery holds for a partner instead
+    -- (test_shaft_sidestep, the alone-hold tests). This one is about the route, so it boots on loaded ground.
     ["a DELIVERY booting in the sky over the base flies home by the arrivals hole"] =
     function(assert_eq)
         local proto = require("protocol")
-        local r = bootAt({ x = OVER_BASE.x, y = SKY_Y, z = OVER_BASE.z }, proto.ROLE.DELIVERY)
+        local r = bootAt({ x = 200, y = SKY_Y, z = OVER_BASE.z }, proto.ROLE.DELIVERY)
+        assert_eq(r.base.inLoadedBase(r.base.getPos()), true, "the precondition: loaded ground")
         pcall(r.base.homeAfterBoot)
         assert_eq(r.route(), "returnToDock",
             "the fix is one safeguard for every role, not a miner-only patch")

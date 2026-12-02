@@ -74,7 +74,8 @@ function Sim:world_restart(t, opts)
       if c.state ~= "off" then
         c:shutdown()
         local gen = c.gen
-        local delay = (c.kind == "gps_host") and gps_delay or Computer.REBOOT_MS
+        -- opts.late[name]: this computer comes back that much later (a slow boot after a restart burst).
+        local delay = (opts.late and opts.late[c.name]) or ((c.kind == "gps_host") and gps_delay or Computer.REBOOT_MS)
         sched:after(delay, function() if c.gen == gen then c:boot() end end)
       end
     end

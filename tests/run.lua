@@ -46,6 +46,7 @@ local files = {
     "tests.test_duplicate_id",
     "tests.test_lost_cancel",
     "tests.test_rescue",
+    "tests.test_boot_escort",
     "tests.test_silent_waits",
     "tests.test_zone_phase",
     "tests.test_zone_ore",

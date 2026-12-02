@@ -71,6 +71,12 @@ return {
     sim:run_until(function() return where ~= nil end, 40 * 60000)
     sim:expect(where ~= nil, s .. " rebooted out near the destination at " .. tostring(where))
     if not where then return end
+    -- A rebooted support stays with its delivery since 2026-12-02 (base.bootEscort), so the walk home alone needs the
+    -- one word that still sends it home: its delivery went on without it. Said as it boots (it registers at about 3 s).
+    for _ = 1, 25 do
+      sim:run_for(200)
+      pcall(function() sim:eval(d, 'peripheral.find("modem").transmit(5, 5, require("protocol").encode("PARTNER_LEFT", "' .. d .. '", "' .. s .. '", {}))') end)
+    end
     -- THE TRAFFIC: the second order as it starts back -- by its position: its log lines reach the sim in batches,
     -- and waiting for "retracing" sent the order two minutes late, after the walk.
     local sent
@@ -81,8 +87,13 @@ return {
     local job2, d2, s2 = (dispatched.lines[2] or ""):match("Dispatched (job_%d+) %[DELIVER%] %-> (node_%d+)%s+support job_%d+ %-> (node_%d+)")
     sim:expect(job2 ~= nil, "a second pair was dispatched as it walked back")
     local all = { d, s, d2, s2 }
+    -- EVERY PAIR SENT, not only the two named: a job re-paired after its support's half ended (2026-12-02) goes out
+    -- with a third pair, and judging the ATC while that pair was still climbing home read its booking as left over.
     local function home()
       for _, n in ipairs(all) do if n and not atDock(comps[n] and comps[n].pos) then return false end end
+      for _, l in ipairs(dispatched.lines) do
+        for n in l:gmatch("%-> (node_%d+)") do if not atDock(comps[n] and comps[n].pos) then return false end end
+      end
       return true
     end
     local function serverDone(j)
@@ -90,7 +101,8 @@ return {
       return false
     end
     sim:run_for(5 * 60000)
-    sim:run_until(function() return home() and (not job2 or serverDone(job2)) end, 3 * 3600000)
+    -- Both orders, not only home(): as one is handed to a third pair every turtle is on a dock for a moment (p1).
+    sim:run_until(function() return home() and serverDone(job) and (not job2 or serverDone(job2)) end, 3 * 3600000)
     sim:run_for(3 * 60000)
     -- the walk: its path's admission, and its climb's
     local pathAt, pathCells, climbAt, secondAt
@@ -127,6 +139,8 @@ return {
     end
     sim:expect(#gaveUp.lines == 0, "nobody gave up blocked by a turtle (" .. #gaveUp.lines .. ": " .. tostring((gaveUp.lines[1] or ""):sub(-100)) .. ")")
     sim:expect(job2 ~= nil and serverDone(job2), "the second order completed (" .. tostring(job2) .. ")")
+    -- The first order too: its support's half ended with the reboot, and it is re-paired rather than sent alone.
+    sim:expect(serverDone(job), "the first order completed too (" .. tostring(job) .. ")")
     for _, n in ipairs(all) do
       if n then
         local p = comps[n] and comps[n].pos

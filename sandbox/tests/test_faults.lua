@@ -88,6 +88,22 @@ TESTS.world_restart = function(t)
   t.eq(late, "waiting", "and comes back late")
 end
 
+-- A SLOW BOOT AFTER A RESTART (T2 replay-k re-judged, 2026-12-02: four miners booted 0.5-6 min after a restart burst,
+-- and the 5-min absent requeue took their jobs). opts.late names computers that come back that much later.
+TESTS.world_restart_late = function(t)
+  local sim = mini()
+  local a = add(sim, { id = 1, kind = "computer", role = "server", pos = { x = 0, y = 64, z = 0 } }, COUNT_BOOTS .. "sleep(1000000)")
+  local b = add(sim, { id = 2, kind = "computer", role = "miner", pos = { x = 10, y = 64, z = 0 } }, COUNT_BOOTS .. "sleep(1000000)")
+  boot_all(sim)
+  sim:world_restart(2000, { late = { [b.name] = 400000 } })
+  sim:run_for(60000)
+  local early = #lines(b)
+  sim:run_for(400000)
+  t.eq(#lines(a), 2, "the others reboot at once")
+  t.eq(early, 1, "the late one is still off a minute later")
+  t.eq(#lines(b), 2, "and boots when its delay is over")
+end
+
 -- An unsaved kill strands a chunky turtle flying away from any loader (T2 crash-d, replay-k); a turtle beside a
 -- placed loader, and everything in the base, runs again; the stranded one boots when a chunky turtle comes into
 -- its chunk (the fleet rescue).

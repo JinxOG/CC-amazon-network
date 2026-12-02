@@ -157,6 +157,27 @@ return {
         assert_eq(partner, "node_s", "the job sent again carries its support")
     end,
 
+    -- 2026-12-02 (sim w3_retrace_long_walk on the rescue's held job): the support rebooted and its half ended
+    -- ("no_word_from_delivery"); the delivery, frozen out with no chunk loader, kept its job under its rescue, was woken,
+    -- went home and was sent its job again with no partner -- it went down the hole ALONE, froze again further out, and
+    -- did that every 4 min. A delivery never goes out alone: with its support's half ended the pair goes again.
+    ["a delivery's job is not sent again alone: with its support's half ended it goes back to be re-paired"] = function(assert_eq)
+        local T, turtle, restore = server()
+        turtle("node_d", proto.ROLE.DELIVERY, DOCK_D, { x = 153, y = 67, z = -2806 }, proto.STATUS.TRAVELLING)
+        turtle("node_s", proto.ROLE.SUPPORT, DOCK_S, { x = 153, y = 67, z = -2797 })
+        pair(T)
+        T.state.jobs["job_0010"].status = "IN_PROGRESS"
+        T.state.jobs["job_0011"].status = "CANCELLED"           -- its half ended: no_word_from_delivery
+        T.state.registry["node_d"].reSendJobId = "job_0010"
+        T.sent = {}
+        T.registry.reSendOnHeartbeat("node_d", proto.STATUS.IDLE)
+        local assigned = sentTo(T, proto.MSG.JOB_ASSIGN, "node_d")
+        local j = T.state.jobs["job_0010"]
+        restore()
+        assert_eq(assigned, 0, "not sent out alone (" .. assigned .. ")")
+        assert_eq(j.status, "PENDING", "back to the queue to be re-paired (" .. tostring(j.status) .. ")")
+    end,
+
     -- R4, 2026-11-17 (sim w3_side_atc): the warehouse recalled a delivery already on its way home; its job went back,
     -- and the server recalled its support as "stale" -- out in the world, alone, it could not get home (it cannot dig).
     -- A support whose delivery is still out is brought home by it; it is recalled only once its delivery is home.

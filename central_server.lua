@@ -759,6 +759,7 @@ function registry.hold(id, reason)
 end
 
 function registry.release(id)
+    if id then registry.rescueRelease(id) end     -- a stranded turtle's held job goes back (no hold needed)
     if not (id and state.operatorHolds and state.operatorHolds[id]) then return end
     state.operatorHolds[id] = nil
     registry.saveHolds()
@@ -933,6 +934,13 @@ function registry.checkTimeouts()
                     id, jobId))
                 jobQueue.complete(jobId)
                 t.jobId = nil
+            elseif jobId and registry.rescueHolds(id) then
+                -- A STRANDED TURTLE KEEPS ITS JOB (the Head Engineer's ruling, 2026-12-02): it holds the
+                -- job's goods, and a rescue for it is in line or out. Released only on a conclusion
+                -- (registry.rescueHolds). The registry's link goes as for any offline turtle; REGISTER
+                -- re-links the job from state.jobs when it is heard again.
+                logInfo(string.format("%s timed out -- %s stays with it while its rescue is %s",
+                    id, jobId, state.rescueOf[id].jobId and "on its way" or "in line"))
             elseif jobId then
                 local job = state.jobs[jobId]
                 jobQueue.reassign(jobId, id, "turtle_timeout")
@@ -2677,7 +2685,9 @@ function jobQueue.checkGhosts()
                 and (not t or not t.online)
             if isAbsent then
                 job.absentSince = job.absentSince or nowSec
-                if nowSec - job.absentSince > 300 then
+                -- Not while a rescue for it is in line or out (registry.rescueHolds): replay-k's four
+                -- requeues at 23:38:06 took jobs from miners that booted 0.5-6 min later.
+                if nowSec - job.absentSince > 300 and not registry.rescueHolds(job.assignedTo) then
                     logWarn(string.format(
                         "Absent-turtle job %s: %s not online for >5min — requeueing",
                         jobId, job.assignedTo))
@@ -3616,11 +3626,170 @@ function registry.loadPositions()
     if type(data) == "table" then state.lastKnown = data end
 end
 
+-- A STRANDED TURTLE KEEPS ITS JOB (the Head Engineer's ruling, 2026-12-02). While a rescue for it is in line
+-- or out and it has not been heard, the two timers that took a silent turtle's job -- turtle_timeout and the
+-- 5-min absent requeue -- leave the job with it: the turtle physically holds the job's goods (a delivery's
+-- ender chest, a miner's loader and sector), and T2 replay-k's four absent requeues at 23:38:06 took jobs from
+-- miners that booted 0.5-6 min later. The job is released only on a conclusion: the rescue fails
+-- (rescueEnded), the turtle says it has no job (its own reports: "recovering:", idle, a ghost), or a player
+-- releases it (rescueRelease).
+function registry.rescueHolds(id)
+    local r = id and state.rescueOf and state.rescueOf[id]
+    return r ~= nil and not r.heard[id]
+end
+
+-- Every live job the turtle holds goes back to the queue (a delivered one is complete: its goods are there).
+function registry.releaseHeldJobs(id, reason)
+    local ids = {}
+    for jid, job in pairs(state.jobs) do
+        if job.assignedTo == id and job.type ~= proto.JOB.RESCUE
+           and (job.status == JOB_STATUS.ASSIGNED or job.status == JOB_STATUS.IN_PROGRESS) then ids[#ids + 1] = jid end
+    end
+    table.sort(ids)
+    for _, jid in ipairs(ids) do
+        if state.jobs[jid].delivered then jobQueue.complete(jid) else jobQueue.reassign(jid, id, reason) end
+    end
+end
+
+-- A player releases a turtle whose rescue is still open: the rescue ends for it and its job goes back.
+function registry.rescueRelease(id)
+    local r = state.rescueOf and state.rescueOf[id]
+    if not r or r.heard[id] then return false end
+    state.rescueGivenUp = state.rescueGivenUp or {}
+    state.rescueGivenUp[id] = "released"
+    r.heard[id] = true
+    local all = true
+    for _, tid in ipairs(r.targets) do if not r.heard[tid] then all = false end end
+    if all and not r.jobId then
+        registry.rescueDrop(r)
+    elseif all then
+        r.done, r.doneSentAt = true, os.epoch("utc")
+        sendTo(r.rescuer, proto.MSG.RESCUE_DONE, { jobId = r.jobId })
+    end
+    local t = state.registry[id]
+    if t and type(t.needsHands) == "string" and t.needsHands:find("^no_support") then t.needsHands = nil end
+    logWarn(string.format("%s released by a player -- its rescue ends and its job goes back to the queue", id))
+    registry.releaseHeldJobs(id, "released_by_player")
+    return true
+end
+
 function registry.rescueHasJob(id)
     for _, job in pairs(state.jobs) do
         if job.assignedTo == id and (job.status == JOB_STATUS.ASSIGNED or job.status == JOB_STATUS.IN_PROGRESS) then return true end
     end
     return false
+end
+
+-- One rescue per chunk: the turtle joins its chunk's, or starts one in line.
+function registry.rescueAdd(id, t, now)
+    local p = t.position
+    local key = registry.rescueChunk(p)
+    local r
+    for _, x in ipairs(state.rescueList) do if x.key == key then r = x; break end end
+    if not r then
+        r = { key = key, targets = {}, heard = {}, lastPos = {}, route = registry.rescueRoute(id, t), since = now }
+        state.rescueList[#state.rescueList + 1] = r
+    end
+    r.targets[#r.targets + 1] = id
+    r.lastPos[id] = { x = p.x, y = p.y, z = p.z }
+    state.rescueOf[id] = r
+    return r
+end
+
+-- A turtle that holds no chunk of its own: a delivery (its support is the pair's chunk loader). Its rescue ends
+-- when it is docked, not on its first word -- woken, it cannot get home alone (sim w3_retrace_long_walk, OTHER).
+function registry.rescueEscorts(id)
+    local t = state.registry[id] or (state.lastKnown or {})[id]
+    return t ~= nil and t.role == proto.ROLE.DELIVERY
+end
+
+function registry.inBaseBox(p)
+    local B = registry.BASE_BOX
+    return p.x >= B[1] and p.x <= B[3] and p.z >= B[2] and p.z <= B[4]
+end
+
+-- The support whose half of the delivery's live job is live too, and that job.
+function registry.ownSupport(id)
+    for jid, job in pairs(state.jobs) do
+        if job.assignedTo == id and job.type == proto.JOB.DELIVER and job.linkedJob
+           and (job.status == JOB_STATUS.ASSIGNED or job.status == JOB_STATUS.IN_PROGRESS) then
+            local sup = state.jobs[job.linkedJob]
+            if sup and sup.assignedTo and (sup.status == JOB_STATUS.ASSIGNED or sup.status == JOB_STATUS.IN_PROGRESS) then
+                return sup.assignedTo, jid
+            end
+        end
+    end
+end
+
+-- The other way round: the delivery a support is out with, unless that is on its dock.
+function registry.ownDelivery(id)
+    for jid, job in pairs(state.jobs) do
+        local did = job.assignedTo
+        if did and job.type == proto.JOB.DELIVER and registry.ownSupport(did) == id then
+            local t = state.registry[did]
+            if not (t and registry.atDock(t)) then return did, jid end
+        end
+    end
+end
+
+-- THE RESCUER IS ITS NEW SUPPORT (the Head Engineer's ruling, 2026-12-02). A delivery woken alone holds still and
+-- says so ("alone:", every 20 s, base.awaitPartnerAlone). Its rescuer, if one is out, and the delivery are named each
+-- other's partner (RESCUE_PAIR, under the rescue's job), and come home as a pair. With none out, one goes now.
+function registry.rescueAlone(id, pos)
+    state.rescueList = state.rescueList or {}
+    state.rescueOf = state.rescueOf or {}
+    local now = os.epoch("utc")
+    local t = state.registry[id]
+    if t and pos then t.position = { x = pos.x, y = pos.y, z = pos.z } end
+    if not (t and t.position and t.position.x) then return end
+    local r = state.rescueOf[id]
+    -- ITS OWN SUPPORT FIRST, when that is out there too (sim w3_rescue_tunnel, 2026-12-02: paired with the rescuer, its
+    -- own support between the two met the rescuer head-on in a tunnel one wide, and neither can dig).
+    local own, pairJob = registry.ownSupport(id)
+    if own then
+        local ot = state.registry[own]
+        local op = ot and ot.position
+        local k = ot and ot.position or (state.lastKnown or {})[own]
+        local heard = math.max(ot and ot.lastSeen or 0, (state.heardFromAt or {})[own] or 0)
+        if not ot or now - heard > registry.RESCUE_SILENT_MS then
+            if k and k.x then return end        -- not heard yet: woken or rescued like any other, or its half ends
+        elseif op and op.x and not registry.inBaseBox(op) then
+            sendTo(id, proto.MSG.RESCUE_PAIR, { partnerId = own, jobId = pairJob })
+            sendTo(own, proto.MSG.RESCUE_PAIR, { partnerId = id, jobId = pairJob })
+            if t.escortSaid ~= own then
+                t.escortSaid = own
+                logInfo(string.format("%s alone at %d,%d,%d -- paired with its own support %s to come home (%s)",
+                    id, t.position.x, t.position.y, t.position.z, own, pairJob))
+            end
+            registry.rescueHeard(id, true)      -- the rescue's part is over: its rescuer, if one is out, goes home
+            return
+        end
+    end
+    if r and r.jobId then
+        sendTo(id, proto.MSG.RESCUE_PAIR, { partnerId = r.rescuer, jobId = r.jobId })
+        sendTo(r.rescuer, proto.MSG.RESCUE_PAIR, { partnerId = id, jobId = r.jobId })
+        if r.paired ~= id then
+            r.paired = id
+            logInfo(string.format("%s alone at %d,%d,%d -- paired with its rescuer %s to come home (%s)",
+                id, t.position.x, t.position.y, t.position.z, r.rescuer, r.jobId))
+        end
+        return
+    end
+    if not r then
+        r = registry.rescueAdd(id, t, now)
+        logWarn(string.format("%s alone at %d,%d,%d with no partner -- a rescue is in line", id,
+            t.position.x, t.position.y, t.position.z))
+        registry.strandCheck(now)       -- sent now if a support is free
+    end
+end
+
+-- What a support that registers is told (REGISTER_ACK): out of the base, the delivery it was with. It waits there for
+-- that delivery's word before it goes (base.bootEscort): a delivery that rebooted too is brought home by it.
+function registry.escortFor(id, p)
+    if p.role ~= proto.ROLE.SUPPORT or type(p.position) ~= "table" or not p.position.x
+       or registry.inBaseBox(p.position) then return nil end
+    local did, jid = registry.ownDelivery(id)
+    return did and { partnerId = did, jobId = jid } or nil
 end
 
 function registry.strandCheck(now)
@@ -3644,21 +3813,13 @@ function registry.strandCheck(now)
         if (t.role == proto.ROLE.MINER or t.role == proto.ROLE.DELIVERY or t.role == proto.ROLE.SUPPORT)
            and not state.rescueOf[id] and p and p.x and p.z
            and (not (p.x >= B[1] and p.x <= B[3] and p.z >= B[2] and p.z <= B[4]) or registry.rescueHasJob(id))
-           and not (type(t.needsHands) == "string" and t.needsHands:find("^rescue_failed")) then
+           and not (type(t.needsHands) == "string" and t.needsHands:find("^rescue_failed"))
+           and not (state.rescueGivenUp and state.rescueGivenUp[id]) then
             local heardFrom = math.max(t.lastSeen or 0, state.startedAt or 0, (state.heardFromAt or {})[id] or 0)
             if now - heardFrom > registry.RESCUE_SILENT_MS then
-                local key = registry.rescueChunk(p)
-                local r
-                for _, x in ipairs(state.rescueList) do if x.key == key then r = x; break end end
-                if not r then
-                    r = { key = key, targets = {}, heard = {}, lastPos = {}, route = registry.rescueRoute(id, t), since = now }
-                    state.rescueList[#state.rescueList + 1] = r
-                end
-                r.targets[#r.targets + 1] = id
-                r.lastPos[id] = { x = p.x, y = p.y, z = p.z }
-                state.rescueOf[id] = r
+                local r = registry.rescueAdd(id, t, now)
                 logWarn(string.format("STRANDED: %s silent %ds at %d,%d,%d (chunk %s) -- a rescue is %s",
-                    id, math.floor((now - heardFrom) / 1000), p.x, p.y, p.z, key, r.jobId and "on its way" or "in line"))
+                    id, math.floor((now - heardFrom) / 1000), p.x, p.y, p.z, r.key, r.jobId and "on its way" or "in line"))
             end
         end
     end
@@ -3669,7 +3830,31 @@ function registry.strandCheck(now)
         if active >= registry.RESCUE_MAX then break end
         if not r.jobId then
             local s = registry.getIdle(proto.ROLE.SUPPORT)[1]
-            if not s then break end
+            if not s then
+                -- NO SUPPORT IN THE FLEET AT ALL (the Head Engineer's ruling, 2026-12-02): nothing will ever come
+                -- free to go, so a player is needed now. The rescue keeps its place and the job waits with it.
+                local any = false
+                for _, x in pairs(state.registry) do if x.role == proto.ROLE.SUPPORT then any = true; break end end
+                if not any then
+                    for _, q in ipairs(state.rescueList) do
+                        if not q.jobId and not q.noSupportSaid then
+                            q.noSupportSaid = true
+                            for _, tid in ipairs(q.targets) do
+                                local p = q.lastPos[tid]
+                                local detail = string.format("no_support: %s silent at %d,%d,%d and the fleet has no support to send",
+                                    tid, p.x, p.y, p.z)
+                                if state.registry[tid] then state.registry[tid].needsHands = detail end
+                                logError(string.format("NEEDS HANDS: %s — %s. Its job waits with it.", tid, detail))
+                            end
+                        end
+                    end
+                end
+                break
+            end
+            for _, tid in ipairs(r.targets) do
+                local tt = state.registry[tid]
+                if tt and type(tt.needsHands) == "string" and tt.needsHands:find("^no_support") then tt.needsHands = nil end
+            end
             local params = { targets = r.targets, y = r.route.y, via = r.route.via, toX = r.route.toX, toZ = r.route.toZ,
                              lastX = r.route.lastX, lastY = r.route.lastY, lastZ = r.route.lastZ, chunk = r.key }
             local jid = jobQueue.add(proto.JOB.RESCUE, params, 1)
@@ -3690,13 +3875,15 @@ end
 
 -- Any message from a turtle. A target heard: its rescue is dropped if still in line, or its rescuer told
 -- (RESCUE_DONE) once every target is heard. A rescuer heard while its rescue is done: told again.
-function registry.rescueHeard(id)
+function registry.rescueHeard(id, home)
     local now = os.epoch("utc")
     -- Any message is hearing it (lastSeen moves only on some types).
     if id then state.heardFromAt = state.heardFromAt or {}; state.heardFromAt[id] = now end
+    if id and state.rescueGivenUp then state.rescueGivenUp[id] = nil end   -- alive: a later silence counts again
     if not state.rescueList then return end
     local r = state.rescueOf and state.rescueOf[id]
     if r and not r.heard[id] then
+        if not home and registry.rescueEscorts(id) then return end   -- a delivery: only docked
         r.heard[id] = true
         local all = true
         for _, tid in ipairs(r.targets) do if not r.heard[tid] then all = false end end
@@ -3728,13 +3915,19 @@ function registry.rescueEnded(jobId, failed, reason)
         if r.jobId == jobId then
             if failed and tostring(reason or ""):find("^rescue_failed") then
                 for _, tid in ipairs(r.targets) do
-                    if not r.heard[tid] then
+                    -- Heard since the rescue began (a delivery not yet home): alive, not a turtle to find.
+                    local alive = ((state.heardFromAt or {})[tid] or 0) >= (r.since or 0)
+                    if not r.heard[tid] and not alive then
                         local p = r.lastPos[tid]
                         local detail = string.format("rescue_failed: %s not heard at %d,%d,%d", tid, p.x, p.y, p.z)
                         local t = state.registry[tid]
                         if t then t.needsHands = detail end
                         logError(string.format("NEEDS HANDS: %s — %s. Its rescuer held its chunk loaded and it never answered: "
                             .. "a player has to find it.", tid, detail))
+                        -- The conclusion the job waited for: it goes back to the queue.
+                        state.rescueGivenUp = state.rescueGivenUp or {}
+                        state.rescueGivenUp[tid] = "rescue_failed"
+                        registry.releaseHeldJobs(tid, "rescue_failed")
                     end
                 end
                 registry.rescueDrop(r)
@@ -4544,6 +4737,7 @@ handlers[proto.MSG.REGISTER] = function(msg)
         ok       = true,
         serverTs = os.epoch("utc"),
         dock     = dock,
+        escort   = registry.escortFor(msg.from, p),
     })
     -- A dock move left it on the cell it just lost (registry.register). Sent
     -- after the ACK, so it reboots knowing its new dock and homeAfterBoot drives
@@ -4678,7 +4872,16 @@ handlers[proto.MSG.STATUS_UPDATE] = function(msg)
     -- this message it held node_181 for good (1.9.142, 21:40).
     if type(p.detail) == "string" and p.detail:find("^recovering:") then
         registry.beginRecovery(msg.from)
+    elseif type(p.detail) == "string" and p.detail:find("^alone: at") then
+        -- A delivery woken alone, holding still for a partner (base.awaitPartnerAlone): its rescuer is named.
+        local ax, ay, az = p.detail:match("^alone: at (%-?%d+),(%-?%d+),(%-?%d+)")
+        pcall(registry.rescueAlone, msg.from, ax and { x = tonumber(ax), y = tonumber(ay), z = tonumber(az) } or nil)
+    elseif type(p.detail) == "string" and p.detail:find("^with: ") then
+        -- A support booted out of the base, waiting for its delivery's word: that home, or its half over, it goes home.
+        if not registry.ownDelivery(msg.from) then sendTo(msg.from, proto.MSG.RESCUE_DONE, {}) end
     elseif type(p.detail) == "string" and p.detail:find("^docked") then
+        if state.registry[msg.from] then state.registry[msg.from].escortSaid = nil end
+        pcall(registry.rescueHeard, msg.from, true)    -- a delivery's rescue ends docked, not on its first word
         registry.endRecovery(msg.from)
         -- Home and docked: it measured, so a "facing unknown" stuck flag is over.
         -- Only a passing HARDWARE check cleared it before, and only miners run one:
@@ -5415,6 +5618,14 @@ function registry.reSendOnHeartbeat(id, status)
             params = {}
             for k, v in pairs(job.params or {}) do params[k] = v end
             params.partnerId = sup.assignedTo
+        elseif job.type == proto.JOB.DELIVER then
+            -- NEVER ALONE (2026-12-02, sim w3_retrace_long_walk on the rescue's held job): its support's half has
+            -- ended, so sent again it would go down the hole alone -- and with no chunk loader of its own it froze
+            -- further out, was rescued, came home and went again, every 4 min. The pair goes again instead.
+            logInfo(string.format("Re-send of %s to %s held back: its support's half has ended -- %s", jid, id,
+                job.delivered and "delivered, the job is complete" or "the job goes back to be re-paired"))
+            if job.delivered then jobQueue.complete(jid) else jobQueue.reassign(jid, id, "support_half_ended") end
+            return
         end
         sendTo(id, proto.MSG.JOB_ASSIGN, proto.payloadJobAssign(job.id, job.type, params))
         logInfo(string.format("Re-sent job %s to %s (first heartbeat)", jid, id))
@@ -8013,7 +8224,11 @@ function server.run()
                 -- One ok, err pair reused: this block is where server.run holds
                 -- the most locals, and CC refuses the file past 200 counted with
                 -- the top level's (tests/test_cc_local_limit.lua).
-                local ok, err = pcall(registry.checkTimeouts)
+                -- The strand check FIRST, as in the wall-clock copy below: a turtle can pass the rescue's 120 s
+                -- and the timeout's 240 s between two ticks (sim w3_slow_boot_keeps_job, 2026-12-02).
+                local ok, err = pcall(registry.strandCheck, hStart)
+                if not ok then logError("Strand check: " .. tostring(err)) end
+                ok, err = pcall(registry.checkTimeouts)
                 if not ok then logError("Health check: " .. tostring(err)) end
                 local tTimeouts = os.epoch("utc")
                 ok, err = pcall(jobQueue.checkGhosts)
@@ -8126,8 +8341,11 @@ function server.run()
             -- Health checks — essential: if healthTimer drops, ghost/absent jobs never clear
             if (wc - lastHealthWC) >= (CFG.HEARTBEAT_TIMEOUT * 1000) then
                 local ok_h, err_h = timed("health", function()
-                    registry.checkTimeouts()
+                    -- The strand check FIRST: this tick runs every HEARTBEAT_TIMEOUT, so a turtle can pass the
+                    -- rescue's 120 s and the timeout's 240 s between two ticks, and its rescue must be in line
+                    -- before the timeout looks for one (sim w3_slow_boot_keeps_job, 2026-12-02).
                     pcall(registry.strandCheck, os.epoch("utc"))
+                    registry.checkTimeouts()
                     pcall(registry.savePositions, os.epoch("utc"))
                     jobQueue.checkGhosts()
                     checkOrphanedMiners()

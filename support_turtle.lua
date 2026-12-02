@@ -20,8 +20,6 @@ local WAIT_FOR_HOLE = {
 }
 
 base.setCanDig(false)
-base.init(proto.ROLE.SUPPORT)
-base.fuel.dockRefuel()
 
 -- ─── THE FLEET RESCUE ────────────────────────────────────────────────────────
 -- The user's ruling (2026-12-01), the Head Engineer's design review. A turtle stranded by an unsaved
@@ -36,9 +34,181 @@ local RESCUE_HOLD_S = 300
 
 local DIR_STEP = { [0] = { 0, -1 }, [1] = { 1, 0 }, [2] = { 0, 1 }, [3] = { -1, 0 } }
 
+-- FOLLOWING A DELIVERY, 1 block behind it, until it says it is home (RETURN_TO_DOCK) or gives up (JOB_ABORT), or
+-- falls silent. The pair code itself: supportJob follows its delivery with it, and since 2026-12-02 a rescuer
+-- named the partner of a delivery it woke follows that delivery home with it (the Head Engineer: "the rescuer IS
+-- the new support"). Its partner is set by the caller.
+local function followDelivery(partnerId)
+    local ascending = false
+    -- R4: when it last heard its delivery itself -- any message from it, its
+    -- PAIR_ALIVE every 20 s among them. Only its delivery's word, or its silence,
+    -- ends the follow; the server's online flag never does (side-e node_218).
+    local PARTNER_SILENT_S = 300
+    local heardAt = os.epoch("utc")
+
+    while true do
+        -- base.receive, not proto.receive. Left UNFILTERED, exactly as it was:
+        -- this loop legitimately takes whatever the partner sends. The win is
+        -- that control traffic is no longer eligible to be swallowed here --
+        -- base.receive only ever returns job-plane messages, so a HEARTBEAT_ACK
+        -- can no longer be absorbed by a following support turtle.
+        -- POSITION_UPDATE is transient and never queued, so it still arrives
+        -- live rather than stale. Authorised by the spec owner's scoped
+        -- Invariant H exception, 2026-09-02: three call sites, no other change.
+        local msg = base.receive(15)
+
+        if base.isRecalled() then
+            print("[SUPPORT] Recalled mid-follow — returning to dock")
+            break
+        end
+
+        if msg and msg.from == partnerId then heardAt = os.epoch("utc") end
+        heardAt = math.max(heardAt, base.partnerHeardAt())
+        -- Hearing nobody at all (a radio blackout), its delivery's silence is no
+        -- news: that time is nobody's silence, as at the ATC. Three supports left
+        -- their deliveries in side test sim's 5-minute blackout before this.
+        if os.epoch("utc") - base.heardAnyAt() > 10000 then heardAt = os.epoch("utc") end
+        -- Its "come home", however it arrived (noted as it came in, R4).
+        if not (msg and msg.type == proto.MSG.RETURN_TO_DOCK) and base.partnerHome() then
+            msg = { type = proto.MSG.RETURN_TO_DOCK, from = partnerId, payload = {} }
+        end
+
+        if not msg then
+            -- Its delivery says nothing for minutes while it waits for the
+            -- warehouse: that is not news. Only a long silence from the delivery
+            -- itself -- it sends PAIR_ALIVE every 20 s -- means it is gone: the
+            -- last line, for a delivery that really died. Asked instead, the
+            -- server answered "offline" for a delivery it had simply not heard
+            -- since its own crash (T2 shakeout-side-e, 02:13:29).
+            local silent = (os.epoch("utc") - heardAt) / 1000
+            if silent > PARTNER_SILENT_S then
+                print(string.format("Partner %s silent %ds -- taken for gone. Returning to dock.", tostring(partnerId), math.floor(silent)))
+                break
+            end
+
+        elseif msg.from == partnerId then
+
+            -- ITS POSITION HEARD WHILE HOLDING IS ITS DESCENDED (R4, 2026-11-17). A
+            -- delivery broadcasts its position only while it travels underground --
+            -- none while it is up delivering -- so one heard now means it is on its
+            -- way again. DESCENDED is sent once: lost in a radio loss, the support
+            -- held on, its delivery went home alone and out of range, and the support
+            -- went home alone 300 s later (sim w3_side_atc, node_55).
+            -- ITS DELIVERY AT A CHUNK'S EDGE (base.awaitSupportInChunk): up behind it by
+            -- its own cells, then where it stands. It only asks while travelling, so this
+            -- is also its DESCENDED, as a position heard while holding is (R4).
+            if msg.type == proto.MSG.SUPPORT_WHERE then
+                ascending = false
+                base.followPartner(msg.payload)
+                local p = base.getPos()
+                base.signalPartnerDirect(proto.MSG.SUPPORT_HERE, partnerId, { x = p.x, y = p.y, z = p.z })
+            end
+            if msg.type == proto.MSG.POSITION_UPDATE and ascending then
+                ascending = false
+                print("Delivery moving again -- resuming follow (its DESCENDED did not reach me)")
+            end
+            if msg.type == proto.MSG.POSITION_UPDATE and not ascending then
+                -- To where delivery just was (1 block behind), by its own cells (base.followPartner)
+                local pl = msg.payload
+                if type(pl) == "table" and (type(pl.tail) == "table" or type(pl.prev) == "table") then
+                    base.followPartner(pl)
+                else
+                    print("[SUPPORT] Invalid POSITION_UPDATE payload, skipping move")
+                end
+
+            elseif msg.type == proto.MSG.ASCENDING then
+                -- Delivery going up to deliver — hold current position. Repeated
+                -- every 10 s while it holds (side-h): said once.
+                if not ascending then print("Delivery ascending — holding position") end
+                ascending = true
+                -- At the holding line it names its slot and its path (R3): come up
+                -- behind it along its own dug cells, not wherever this one lagged.
+                if msg.payload and msg.payload.slot then base.walkPartnerTrail() end
+                base.sendProgress("Holding while delivery delivers")
+
+            elseif msg.type == proto.MSG.DESCENDED then
+                -- Delivery back underground — resume following
+                ascending = false
+                print("Delivery descended — resuming follow")
+
+            elseif msg.type == proto.MSG.RETURN_TO_DOCK then
+                -- Delivery is inside building but still near arrivals hole.
+                -- Wait for it to clear the area before ascending.
+                print("Delivery inside — waiting for it to clear arrivals hole...")
+                sleep(8)
+                -- Up its delivery's own cells first (T2 shakeout-side-h, node_219: its
+                -- hold notice lost, it planned its own way from 6 cells off, into rock,
+                -- and retraced 158 steps). The come-home carries the path too.
+                base.walkPartnerTrail()
+                print("Ascending and returning to dock independently")
+                break
+
+            elseif msg.type == proto.MSG.JOB_ABORT then
+                print("JOB_ABORT received mid-job — returning to dock immediately.")
+                break
+
+            end
+        end
+    end
+end
+
+-- BOOTED OUT OF THE BASE WITH A DELIVERY (the server's REGISTER_ACK names it; sim w3_rescue_tunnel, 2026-12-02). Going
+-- home at once, it left a delivery that had rebooted too -- which holds still, alone, with no chunk loader -- or met its
+-- rescuer head-on. So it waits for that delivery's word: named its partner (RESCUE_PAIR), or told it travels or delivers
+-- (WITH_ME), it follows it home -- a delivery is never left alone out there; that it is gone without it (any other word),
+-- it goes home. PAIR_ALIVE alone says neither. The server ends the wait if the delivery is home or this half is over
+-- (RESCUE_DONE, its answer to "with:" every 20 s).
+local WITH_ME = { [proto.MSG.SUPPORT_WHERE] = true, [proto.MSG.POSITION_UPDATE] = true, [proto.MSG.ASCENDING] = true,
+                  [proto.MSG.DESCENDED] = true, [proto.MSG.RETURN_TO_DOCK] = true }
+local ESCORT_SILENT_S = 300        -- the last line, as in followDelivery: a delivery that really died
+base.bootEscort = function(e)
+    local pid = e.partnerId
+    base.resetRescueDone()
+    base.setPartnerId(pid, e.jobId)
+    print("[SUPPORT] Booted out with " .. tostring(pid) .. " -- waiting for its word")
+    local heardAt, said = os.epoch("utc"), nil
+    while true do
+        local now = os.epoch("utc")
+        if not said or now - said >= 20000 then
+            said = now
+            pcall(base.sendProgress, "with: " .. tostring(pid) .. " -- waiting for its word")
+        end
+        local m = base.receive(2)
+        now = os.epoch("utc")
+        local pr = base.rescuePair()
+        local word = m and m.from == pid and m.type or nil
+        if (pr and pr.partnerId == pid) or (word and WITH_ME[word]) then
+            base.resetRescuePair()
+            print("[SUPPORT] " .. tostring(pid) .. " is out here (" .. tostring(word or "alone") .. ") -- with it again")
+            followDelivery(pid)
+            break
+        elseif word == proto.MSG.PAIR_ALIVE then
+            heardAt = now
+        elseif word then
+            print("[SUPPORT] " .. tostring(pid) .. " goes on without me (" .. tostring(word) .. ") -- going home")
+            break
+        elseif base.rescueDone() then
+            print("[SUPPORT] The server says " .. tostring(pid) .. " needs no support -- going home")
+            break
+        end
+        if now - base.heardAnyAt() > 10000 then heardAt = now end      -- a radio blackout is nobody's silence
+        if (now - heardAt) / 1000 > ESCORT_SILENT_S then
+            print("[SUPPORT] " .. tostring(pid) .. " silent " .. ESCORT_SILENT_S .. "s -- taken for gone. Going home.")
+            break
+        end
+    end
+    base.resetRescueDone()
+    base.setPartnerId(nil)
+end
+
+-- Only now: base.init takes a turtle booted in the field home, and asks base.bootEscort (above) first.
+base.init(proto.ROLE.SUPPORT)
+base.fuel.dockRefuel()
+
 local function rescueJob(job)
     local p = job.params or {}
     base.resetRescueDone()
+    base.resetRescuePair()
     base.setStatus(proto.STATUS.WORKING, job.id)
     local sky = p.via == "sky"
     local function done() return base.rescueDone() or base.isRecalled() end
@@ -86,7 +256,7 @@ local function rescueJob(job)
     -- HOLD, counted from here: in its chunk, or at the route's far end when it was never met.
     local holdFrom = os.epoch("utc")
     local reported = 0
-    while not done() and os.epoch("utc") - holdFrom < RESCUE_HOLD_S * 1000 do
+    while not done() and not base.rescuePair() and os.epoch("utc") - holdFrom < RESCUE_HOLD_S * 1000 do
         local now = os.epoch("utc")
         if now - reported >= 20000 then
             reported = now
@@ -95,6 +265,21 @@ local function rescueJob(job)
                 q.x, q.y, q.z, table.concat(p.targets or {}, ",")))
         end
         sleep(2)
+    end
+    -- THE RESCUER IS ITS NEW SUPPORT (the Head Engineer's ruling, 2026-12-02): a delivery it woke has no chunk loader
+    -- of its own and holds still, alone, until it is given a partner; the server names this rescuer. The two come home
+    -- as a pair -- the chunk gate, SUPPORT_WHERE/HERE, its come-home -- with the pair code itself (followDelivery).
+    local pr = base.rescuePair()
+    if pr and not base.isRecalled() then
+        base.resetRescuePair()
+        print(string.format("[RESCUE] paired with %s -- bringing it home as its support", tostring(pr.partnerId)))
+        base.setPartnerId(pr.partnerId, job.id)
+        base.setStatus(proto.STATUS.TRAVELLING, job.id)
+        followDelivery(pr.partnerId)
+        base.setPartnerId(nil)
+        base.returnToDock()
+        base.resetRescueDone()
+        return base.sendComplete()
     end
     local heard = base.rescueDone()
     q = base.getPos()
@@ -225,117 +410,7 @@ local function supportJob(job)
     base.sendProgress("Following " .. partnerId)
     print("Following " .. partnerId .. " (1 block behind)")
 
-    local ascending = false
-    -- R4: when it last heard its delivery itself -- any message from it, its
-    -- PAIR_ALIVE every 20 s among them. Only its delivery's word, or its silence,
-    -- ends the follow; the server's online flag never does (side-e node_218).
-    local PARTNER_SILENT_S = 300
-    local heardAt = os.epoch("utc")
-
-    while true do
-        -- base.receive, not proto.receive. Left UNFILTERED, exactly as it was:
-        -- this loop legitimately takes whatever the partner sends. The win is
-        -- that control traffic is no longer eligible to be swallowed here --
-        -- base.receive only ever returns job-plane messages, so a HEARTBEAT_ACK
-        -- can no longer be absorbed by a following support turtle.
-        -- POSITION_UPDATE is transient and never queued, so it still arrives
-        -- live rather than stale. Authorised by the spec owner's scoped
-        -- Invariant H exception, 2026-09-02: three call sites, no other change.
-        local msg = base.receive(15)
-
-        if base.isRecalled() then
-            print("[SUPPORT] Recalled mid-follow — returning to dock")
-            break
-        end
-
-        if msg and msg.from == partnerId then heardAt = os.epoch("utc") end
-        heardAt = math.max(heardAt, base.partnerHeardAt())
-        -- Hearing nobody at all (a radio blackout), its delivery's silence is no
-        -- news: that time is nobody's silence, as at the ATC. Three supports left
-        -- their deliveries in side test sim's 5-minute blackout before this.
-        if os.epoch("utc") - base.heardAnyAt() > 10000 then heardAt = os.epoch("utc") end
-        -- Its "come home", however it arrived (noted as it came in, R4).
-        if not (msg and msg.type == proto.MSG.RETURN_TO_DOCK) and base.partnerHome() then
-            msg = { type = proto.MSG.RETURN_TO_DOCK, from = partnerId, payload = {} }
-        end
-
-        if not msg then
-            -- Its delivery says nothing for minutes while it waits for the
-            -- warehouse: that is not news. Only a long silence from the delivery
-            -- itself -- it sends PAIR_ALIVE every 20 s -- means it is gone: the
-            -- last line, for a delivery that really died. Asked instead, the
-            -- server answered "offline" for a delivery it had simply not heard
-            -- since its own crash (T2 shakeout-side-e, 02:13:29).
-            local silent = (os.epoch("utc") - heardAt) / 1000
-            if silent > PARTNER_SILENT_S then
-                print(string.format("Partner %s silent %ds -- taken for gone. Returning to dock.", tostring(partnerId), math.floor(silent)))
-                break
-            end
-
-        elseif msg.from == partnerId then
-
-            -- ITS POSITION HEARD WHILE HOLDING IS ITS DESCENDED (R4, 2026-11-17). A
-            -- delivery broadcasts its position only while it travels underground --
-            -- none while it is up delivering -- so one heard now means it is on its
-            -- way again. DESCENDED is sent once: lost in a radio loss, the support
-            -- held on, its delivery went home alone and out of range, and the support
-            -- went home alone 300 s later (sim w3_side_atc, node_55).
-            -- ITS DELIVERY AT A CHUNK'S EDGE (base.awaitSupportInChunk): up behind it by
-            -- its own cells, then where it stands. It only asks while travelling, so this
-            -- is also its DESCENDED, as a position heard while holding is (R4).
-            if msg.type == proto.MSG.SUPPORT_WHERE then
-                ascending = false
-                base.followPartner(msg.payload)
-                local p = base.getPos()
-                base.signalPartnerDirect(proto.MSG.SUPPORT_HERE, partnerId, { x = p.x, y = p.y, z = p.z })
-            end
-            if msg.type == proto.MSG.POSITION_UPDATE and ascending then
-                ascending = false
-                print("Delivery moving again -- resuming follow (its DESCENDED did not reach me)")
-            end
-            if msg.type == proto.MSG.POSITION_UPDATE and not ascending then
-                -- To where delivery just was (1 block behind), by its own cells (base.followPartner)
-                local pl = msg.payload
-                if type(pl) == "table" and (type(pl.tail) == "table" or type(pl.prev) == "table") then
-                    base.followPartner(pl)
-                else
-                    print("[SUPPORT] Invalid POSITION_UPDATE payload, skipping move")
-                end
-
-            elseif msg.type == proto.MSG.ASCENDING then
-                -- Delivery going up to deliver — hold current position. Repeated
-                -- every 10 s while it holds (side-h): said once.
-                if not ascending then print("Delivery ascending — holding position") end
-                ascending = true
-                -- At the holding line it names its slot and its path (R3): come up
-                -- behind it along its own dug cells, not wherever this one lagged.
-                if msg.payload and msg.payload.slot then base.walkPartnerTrail() end
-                base.sendProgress("Holding while delivery delivers")
-
-            elseif msg.type == proto.MSG.DESCENDED then
-                -- Delivery back underground — resume following
-                ascending = false
-                print("Delivery descended — resuming follow")
-
-            elseif msg.type == proto.MSG.RETURN_TO_DOCK then
-                -- Delivery is inside building but still near arrivals hole.
-                -- Wait for it to clear the area before ascending.
-                print("Delivery inside — waiting for it to clear arrivals hole...")
-                sleep(8)
-                -- Up its delivery's own cells first (T2 shakeout-side-h, node_219: its
-                -- hold notice lost, it planned its own way from 6 cells off, into rock,
-                -- and retraced 158 steps). The come-home carries the path too.
-                base.walkPartnerTrail()
-                print("Ascending and returning to dock independently")
-                break
-
-            elseif msg.type == proto.MSG.JOB_ABORT then
-                print("JOB_ABORT received mid-job — returning to dock immediately.")
-                break
-
-            end
-        end
-    end
+    followDelivery(partnerId)
 
     -- ── Step 5: Return to dock ────────────────────────────────────────────────
 

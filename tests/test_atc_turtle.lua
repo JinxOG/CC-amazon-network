@@ -339,7 +339,7 @@ return {
     -- turtle_base calls turtle.dig/digUp/digDown directly: every one goes through digGuarded (or tryMove's guarded branch).
     ["no direct turtle.dig() call in turtle_base: every dig is guarded"] = function(assert_eq)
         local f = io.open("turtle_base.lua", "r")
-        local src = f:read("a"); f:close()
+        local src = f:read("*a"); f:close()   -- "*a": Lua 5.2 (the sim's interpreter) refuses "a"
         local raw = {}
         local n = 0
         for line in (src .. "\n"):gmatch("([^\n]*)\n") do
