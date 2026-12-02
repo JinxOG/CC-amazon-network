@@ -719,6 +719,10 @@ SWEEP_RX = re.compile(r"(node_\d+) silent \d+s: booking dropped")
 PARTNER_RX = (
     ("support_silent", re.compile(r"Support (node_\d+) silent \d+s at the edge of chunk")),
     ("partner_silent", re.compile(r"Partner (?:(node_\d+) )?silent \d+s -- taken for gone")),
+    # the server's job timeouts on a silent turtle (central_server; last lines only once a rescue holds a stranded turtle's job,
+    # the head engineer's ruling 2026-12-02): a turtle heard again after its job was taken was alive
+    ("absent_requeue", re.compile(r"Absent-turtle job job_\d+: (node_\d+) not online for")),
+    ("turtle_timeout", re.compile(r"Job job_\d+ back to queue \(from (node_\d+): turtle_timeout\)")),
 )
 
 
@@ -1500,7 +1504,8 @@ def _render(rep):
           "- No turtle decommissioned: **%d decommissioned** (and %d expected hands, %d duplicate id(s) from a crash, counted "
           "apart)" % (c["decommissioned"], c["expected_hands"], c.get("duplicate_id", 0)),
           "- No wait cleared only by a timer (the user, 2026-11-17): **%d wait(s) cleared only by a timer**%s (evidence: %d log "
-          "lines scanned; %d ATC sweep(s) and %d partner-silence net(s) for a turtle never heard again, counted apart as dead)" % (
+          "lines scanned; %d ATC sweep(s) and %d other silence net(s) (partner silence, job timeouts) for a turtle never heard again, "
+          "counted apart as dead)" % (
               len(rep["timer_clears"]), (" -- " + ", ".join("%s %d" % (k, n) for k, n in sorted(
                   {c["kind"]: sum(1 for x in rep["timer_clears"] if x["kind"] == c["kind"]) for c in rep["timer_clears"]}.items())))
               if rep["timer_clears"] else "", rep["timer_evidence"]["lines_scanned"], rep["timer_evidence"]["dead_sweeps"],
