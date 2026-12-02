@@ -96,6 +96,11 @@ VERDICTS = ("ok", "stuck_recovered", "decommissioned", "lost", "expected_hands",
 # The server parks both and asks for hands (W3's duplicate_id). The world made it, not the code: counted apart, and listed.
 DUPLICATE_RX = re.compile(r"^duplicate_id\b")
 GPS_JUMP_RX = re.compile(r"GPS jump (taken|not taken):")
+# THE FLEET RESCUE (W3 w3-rescue c39648b; the user's ruling 2026-12-01): the server's own lines for a turtle stranded by an unsaved
+# kill, woken by a support sent to it. Counted by turtle, once each; a failure is also NEEDS HANDS rescue_failed (a verdict).
+RESCUE_STRANDED_RX = re.compile(r"STRANDED: (node_\d+) silent \d+s at ")
+RESCUE_DONE_RX = re.compile(r"(node_\d+) heard again -- rescuer node_\d+ told it is done")
+RESCUE_FAILED_RX = re.compile(r"NEEDS HANDS: (node_\d+) \S+ rescue_failed: ")
 SECTIONS = ["Pass bar", "Stuck or failed turtles", "Jams", "Jobs completed by type", "Faults fired by type",
             "Decommissioned turtles and why", "Expected hands", "First 6 h against last 6 h", "Housekeeping",
             "EXPECTED (board cards open at run time)", "Draft board cards", "Evidence and gaps"]
@@ -1334,6 +1339,13 @@ def build_report(run_dir, expected=None):
     stuck_end = sum(1 for a in fd["all"].values() if any(e["open"] for e in a["episodes"]))
     gone_end = sum(1 for a in fd["all"].values() if (a["gone"]["silent_ms"] or 0) > GONE_MS)
     hands_end = sum(1 for a in fd["all"].values() if a["needs_hands"] and a["verdict"] not in ("expected_hands", "duplicate_id"))
+    stranded, rescued, rescue_failed = set(), set(), set()
+    for l in R["lines"]:
+        for rx, into in ((RESCUE_STRANDED_RX, stranded), (RESCUE_DONE_RX, rescued), (RESCUE_FAILED_RX, rescue_failed)):
+            m = rx.search(l["msg"])
+            if m:
+                into.add(m.group(1))
+    rescues = {"stranded": len(stranded), "rescued": len(rescued), "failed": len(rescue_failed)}
     gps_jumps = {"taken": 0, "not_taken": 0}
     for l in R["lines"]:
         m = GPS_JUMP_RX.search(l["msg"])
@@ -1435,7 +1447,7 @@ def build_report(run_dir, expected=None):
         "long_sites": [dict(s, jobs=sorted(s["jobs"])) for s in long_sites(R)] if R["kind"] == "t2" else None,
         "faults": fstats, "fault_evidence": fevidence, "housekeeping": hk, "hours": hours, "drift": drift,
         "log_gaps": [{"from": a, "to": b} for a, b in log_gaps], "snap_gaps": [{"from": a, "to": b} for a, b in snap_gaps],
-        "cards": cards, "expected": exp, "timer_clears": tclears, "timer_evidence": tevidence, "atc_waits": awaits, "stale_holds": stale, "gps_jumps": gps_jumps,
+        "cards": cards, "expected": exp, "timer_clears": tclears, "timer_evidence": tevidence, "atc_waits": awaits, "stale_holds": stale, "gps_jumps": gps_jumps, "rescues": rescues,
         "evidence": {"log_lines": len(R["lines"]), "unparsed_lines": R["unparsed"], "snapshots": len(R["snapshots"]),
                      "stale_snapshots": R["stale"], "turtles": len(fd["all"]), "loaders": fd["loaders"], "fault_lines": fevidence,
                      "windows": len(W)},
@@ -1499,6 +1511,9 @@ def _render(rep):
           "- No stale ATC hold: **%d stale hold(s)** (a section held while its turtle sat IDLE on its own dock for %d snapshots "
           "running; evidence: %d snapshots judged against the ATC's minute summary)" % (
               len(rep["stale_holds"]), STALE_SNAPSHOTS, ev["snapshots"]),
+          "- Rescues: %d turtle(s) stranded, %d rescued, %d failed (the server's STRANDED / heard again / rescue_failed lines; "
+          "a failed one is also a NEEDS HANDS verdict above)" % (rep["rescues"]["stranded"], rep["rescues"]["rescued"],
+                                                                 rep["rescues"]["failed"]),
           "- Verdicts: %s; stuck at least once: %d" % (", ".join("%s %d" % (k, c[k]) for k in VERDICTS), rep["stuck_ever"])]
     if judged == 0:
         o.append("- TRUNCATED: no turtle could be judged, so none of the counts above is evidence")

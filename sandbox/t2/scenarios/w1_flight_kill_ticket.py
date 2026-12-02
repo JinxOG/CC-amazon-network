@@ -87,6 +87,14 @@ def steps(ctx):
     ctx.expect(bool(miners), "found miners (%s)" % miners)
     if not miners:
         return
+
+    # THE ARRIVALS SIDE MUST BE MADE TO TICK, or the recovery below measures the test world instead of the fleet.
+    # The chunk column at x 224-239 beside the arrivals hole does not tick in this world: turtles freeze at
+    # 228,67,-2801 and reboot. A turtle coming home the proper way comes down THAT hole, so without this the flight
+    # home would fail for a reason that has nothing to do with the code under test. Recorded as an intervention,
+    # which it is -- and live must load this area by its own means.
+    ctx.note("forceload of the arrivals column: %s" % c.command("forceload add 224 -2801").strip()[:120])
+
     ctx.dispatch("ORDER_MINE", ZONE)
 
     # ---- find a miner actually in flight at sky height, from the GAME ----
@@ -258,3 +266,79 @@ def steps(ctx):
                    % ("CLEAN saved restart, which is the stronger result of the two" if saved else "hard unsaved kill"))
     ctx.note("MECHANISM VERDICT (%s): %s" % (KILL_MODE, verdict))
     ctx.expect(verdict is not None, "the experiment produced a reading: %s" % verdict)
+
+    # ---- AND THEN: DOES IT ACTUALLY GET HOME? The T2 proof of 1.9.174 and 1.9.175. ----
+    #
+    # w1-flight-restart-b answered the chunk question yes and then found a second fault: the miner came back, booted
+    # perfectly, and could not get home. It judged itself "inside the building" from y 200 (isInsideBuilding is a
+    # half-space), took the INTERNAL TAXIWAY, landed on the base roof at y 88 -- and then announced "Ready ...
+    # Pos:209,88,-2813" as IDLE, so the server dispatched it and job_0206 failed after three departure retries.
+    #
+    # 1.9.174 routes the sky case into the field-reboot return the fleet already proves every run: the sky holding
+    # line and the arrivals hole under the ATC (an ORDINARY arrival, no priority -- W3's ruling). 1.9.175 withholds
+    # Ready for every role while the turtle is off its dock and reports RETURNING instead.
+    #
+    # Anchored on the turtle having come back at all, so a run where nothing returned reports INCONCLUSIVE rather
+    # than passing on an empty window.
+    if not (loaded_after and running_after):
+        ctx.note("INCONCLUSIVE for the recovery: the turtle did not come back, so there was nothing to watch come home")
+        return
+
+    dock = None
+    for l in ctx.log_lines("Assigned dock"):
+        if ("node_%d#" % cid) in l:
+            m = re.search(r"\((-?\d+),(-?\d+),(-?\d+)\)", l)
+            if m:
+                dock = tuple(int(g) for g in m.groups())
+    ctx.note("its dock, from its own registration line: %s" % (dock,))
+    ctx.expect(dock is not None,
+               "we know where its dock is (%s) -- without that, 'did it get home' cannot be asked of the world" % (dock,))
+    if not dock:
+        return
+
+    def at_dock():
+        row = c.computers().get(cid) or {}
+        p = row.get("pos")
+        return bool(p and p[0] == dock[0] and p[2] == dock[2] and p[1] == dock[1])
+
+    home = ctx.wait_until(at_dock, 2 * 3600, poll=20)
+    row = c.computers().get(cid) or {}
+    ctx.note("after the recovery: position=%s, running=%s" % (row.get("pos"), row.get("on")))
+
+    # RULE (b) FIRST, because it holds whether or not the flight succeeds: while it was off its dock it must have
+    # said RETURNING rather than Ready. This is the exact line 1.9.175 added.
+    held = [l for l in ctx.log_lines("RETURNING, not ready for work") if ("node_%d#" % cid) in l]
+    ctx.note("'RETURNING, not ready for work' lines from node_%d: %d" % (cid, len(held)))
+    ctx.expect(bool(held),
+               "it reported RETURNING instead of Ready while off its dock (%d lines) -- node_183 announced itself "
+               "Ready from the base roof and the server dispatched it on that word" % len(held))
+
+    # RULE (a): it came home, and by the proper route rather than straight down.
+    jammed = [l for l in ctx.log_lines("could not reach arrivals hole") if ("node_%d#" % cid) in l]
+    plunged = [l for l in ctx.log_lines("internal return failed") if ("node_%d#" % cid) in l]
+    sky = [l for l in ctx.log_lines("Sky arrival") if ("node_%d#" % cid) in l]
+    ctx.note("route evidence for node_%d: sky-arrival lines=%d, 'internal return failed'=%d, "
+             "'could not reach arrivals hole'=%d" % (cid, len(sky), len(plunged), len(jammed)))
+    ctx.expect(not plunged,
+               "it did not try the internal taxiway from the sky (%d 'internal return failed' lines) -- that is the "
+               "branch that walked it onto the roof" % len(plunged))
+    ctx.expect(bool(home) and at_dock(),
+               "and it reached its own dock at %s (now at %s) -- the whole point of both releases"
+               % (dock, row.get("pos")))
+
+    # AND ONLY THEN Ready: the first Ready line must come after it docked, not before.
+    ready = [l for l in ctx.log_lines("Ready. Fuel") if ("node_%d#" % cid) in l]
+    ctx.note("'Ready. Fuel' lines from node_%d after the restart: %d" % (cid, len(ready)))
+    for l in ready[-2:]:
+        ctx.note("ready line: %s" % l.strip()[-120:])
+    offdock_ready = [l for l in ready if ("%d,%d,%d" % (dock[0], dock[1], dock[2])) not in l]
+    # SAYING WHAT ZERO MEANS, so this cannot read as proof when it is merely empty. With 1.9.175 the expected count
+    # here is ZERO: finishBoot runs once, at boot, and a turtle that boots off its dock reports RETURNING and never
+    # logs Ready at all -- it docks later through its job handler, which logs DOCKED instead. So this check can only
+    # ever catch a Ready logged from the WRONG PLACE, which is exactly node_183's "Ready ... Pos:209,88,-2813". The
+    # positive evidence that rule (b) fired is the RETURNING assertion above, and that it docked is the one before.
+    ctx.expect(not offdock_ready,
+               "no Ready names anywhere but its own dock (%d Ready lines in all, %d of them away from the dock: %s) "
+               "-- zero Ready lines is the EXPECTED result here and is not itself evidence; this check exists to "
+               "catch a Ready logged from the roof"
+               % (len(ready), len(offdock_ready), [l.strip()[-80:] for l in offdock_ready[:2]] or "none"))

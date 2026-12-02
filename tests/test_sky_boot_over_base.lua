@@ -213,4 +213,16 @@ return {
         assert_eq(r.base.statusForTest(), proto.STATUS.IDLE)
         assert_eq(r.said("needs_hands"), false, "and it asks for nothing")
     end,
+
+    ["a turtle in the sky directly above its own dock is also held back"] =
+    function(assert_eq)
+        -- The HEIGHT half of "am I home", which the x/z half hides: a turtle on the sky lane straight above its own
+        -- dock column matches x and z exactly. Without the floor-level test it would come up IDLE and takeable from
+        -- 133 blocks up -- the same shape of hole the mutation gate found in atDock earlier on this card.
+        local proto = require("protocol")
+        local dock = dockOf()
+        local r = bootAt({ x = dock.x, y = SKY_Y, z = dock.z })
+        assert_eq(r.base.finishBoot(), false, "matching x and z is not being home")
+        assert_eq(r.base.statusForTest(), proto.STATUS.RETURNING)
+    end,
 }
