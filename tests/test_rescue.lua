@@ -223,6 +223,38 @@ return {
         assert_eq((p.toX or 0) .. "," .. (p.toZ or 0), "250,-2700", "along its route to its destination")
     end,
 
+    -- T2 w3-rescue-flight-kill-a (2026-12-02): node_183 was last saved climbing the dispatch hole's column, at
+    -- 143,148,-2813, and killed on its lane at 211,200,-2813. The rescue chose "tunnel" from that stale height, went
+    -- underground and never reached its chunk: rescue_failed. Sky or tunnel is the ROLE's -- a miner flies, a delivery
+    -- or support goes underground -- and a miner's height is its travel band when its remembered one is a climb.
+    ["a miner remembered climbing is rescued by the sky at its band"] = function(assert_eq)
+        local T, at, restore = server()
+        local jid = miner(T, "node_183", { x = 143, y = 148, z = -2813 }, 300, 1920, -2624)
+        T.state.jobs[jid].params.travelYOffset = 10
+        support(T, "node_104", 0)
+        T.registry.strandCheck(os.epoch("utc"))
+        local a = assigns(T)
+        restore()
+        local p = a[1] and a[1].payload.params or {}
+        assert_eq(p.via, "sky", "by the sky (" .. tostring(p.via) .. ")")
+        assert_eq(p.y, 210, "at its band, 200 + 10 (" .. tostring(p.y) .. ")")
+    end,
+
+    ["a delivery is rescued underground whatever height it was last saved at"] = function(assert_eq)
+        local T, at, restore = server()
+        T.state.registry["node_34"] = { id = "node_34", role = proto.ROLE.DELIVERY, status = proto.STATUS.IDLE, online = false,
+            fuel = 90000, lastSeen = NOW - 300000, position = { x = 250, y = 67, z = -2700 } }
+        T.state.jobs["job_1"] = { id = "job_1", type = proto.JOB.DELIVER, status = "IN_PROGRESS", assignedTo = "node_34",
+            params = { destination = { x = 250, y = 67, z = -2700 } }, history = {}, updatedAt = NOW }
+        support(T, "node_301", 0)
+        T.registry.strandCheck(os.epoch("utc"))
+        local a = assigns(T)
+        restore()
+        local p = a[1] and a[1].payload.params or {}
+        assert_eq(p.via, "tunnel", "underground (" .. tostring(p.via) .. ")")
+        assert_eq(p.y, 60, "at the tunnel's height (" .. tostring(p.y) .. ")")
+    end,
+
     ["a rescue that never hears its turtle raises NEEDS HANDS naming the place"] = function(assert_eq)
         local T, at, restore = server()
         miner(T, "node_269", { x = 552, y = 210, z = -2425 }, 130, 544, -1664)

@@ -3560,6 +3560,7 @@ function registry.rescueChunk(p) return math.floor(p.x / 16) .. "," .. math.floo
 function registry.rescueRoute(id, t)
     local p = t.position
     local toX, toZ = p.x, p.z
+    local yOff = 0
     for jid, job in pairs(state.jobs) do
         if job.assignedTo == id and (job.status == JOB_STATUS.ASSIGNED or job.status == JOB_STATUS.IN_PROGRESS) then
             local z = state.miningZones[jid]
@@ -3570,10 +3571,19 @@ function registry.rescueRoute(id, t)
             end
             if la then toX, toZ = la.x + registry.RESCUE_STAND_OFFSET, la.z + registry.RESCUE_STAND_OFFSET
             elseif dest then toX, toZ = dest.x, dest.z end
+            yOff = (job.params and job.params.travelYOffset) or 0
             break
         end
     end
-    return { y = p.y, via = (p.y >= 150) and "sky" or "tunnel", toX = toX, toZ = toZ,
+    -- SKY OR TUNNEL IS THE ROLE'S (T2 w3-rescue-flight-kill-a, 2026-12-02): node_183 was last saved
+    -- climbing the dispatch hole at 143,148,-2813 and killed on its lane at 211,200,-2813; chosen from
+    -- that stale height, the rescue went underground and never reached its chunk. A miner flies -- at
+    -- its remembered height when that is a lane, else at its travel band; a delivery or support goes
+    -- underground, at the tunnel's height. A chunk is a whole column: passing through it at any
+    -- safe height wakes what is in it.
+    local sky = t.role == proto.ROLE.MINER
+    local y = sky and ((p.y >= 150) and p.y or (200 + yOff)) or 60
+    return { y = y, via = sky and "sky" or "tunnel", toX = toX, toZ = toZ,
              lastX = p.x, lastY = p.y, lastZ = p.z }
 end
 
