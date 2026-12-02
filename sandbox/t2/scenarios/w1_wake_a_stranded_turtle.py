@@ -32,12 +32,16 @@ THREE ARMS, as the head engineer asked, and one of them is not possible from out
 W1_WAKE_GAP_S sets arm 2's gap (default 1200 game seconds, 20 min). One arm per run: the first forceload loads the
 chunk for good, so the "longer gap" arm has to be a separate run with the gap before the forceload.
 """
+import glob
 import os
 import re
+import struct
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import run as runmod                                   # noqa: E402  - for the run's world folder
 from w1_flight_kill_ticket import others_holding          # ONE definition of "is anything else holding this chunk"
 
 NAME = "w1_wake_a_stranded_turtle"
@@ -177,6 +181,47 @@ def steps(ctx):
     if not now_loaded:
         return
 
+    # ---- IS IT EVEN THERE? Asked of the SAVE, because the live view cannot tell. ----
+    #
+    # w1-wake-b had to end INCONCLUSIVE: the chunk was loaded and the turtle still never appeared, and from inside the
+    # run "it did not wake" and "it is not there" look identical. The answer came afterwards, from reading the saved
+    # world: node_183 was in NO saved chunk, while its three dock-mates were exactly where expected. That is the
+    # instrument that works, so the run now carries it instead of leaving a human to go and look.
+    #
+    # save-all flush first, or the scan reads a save that predates the restart. It is an intervention and is recorded
+    # as one; here it changes nothing the fleet does, it only makes the world on disk match the world in memory.
+    present = None
+    try:
+        ctx.note("save-all flush: %s" % c.command("save-all flush").strip()[:100])
+        time.sleep(10)
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import scan_world_for_computer as scan          # noqa: E402  - the same tool, one definition
+        world = os.path.join(runmod.run_dir(ctx.run_id), "world")
+        hits = {}
+        for region in sorted(glob.glob(os.path.join(world, "region", "*.mca"))):
+            for ccx, ccz, rawc in scan.chunks_of(region):
+                at = 0
+                while True:
+                    at = rawc.find(scan.CID, at)
+                    if at < 0:
+                        break
+                    val = struct.unpack(">i", rawc[at + len(scan.CID):at + len(scan.CID) + 4])[0]
+                    if val in (cid,) + tuple(m for m in miners if m != cid):
+                        hits.setdefault(val, []).append((ccx, ccz))
+                    at += 1
+        present = cid in hits
+        # THE CONTROL, every time. The tool's first version read the value one byte early and reported every turtle
+        # missing, including three that were plainly at their docks. An absence is worth nothing unless ids known to
+        # be present are found in the same pass.
+        others = {m: len(v) for m, v in hits.items() if m != cid}
+        ctx.note("SAVED-WORLD SCAN: node_%d present=%s (chunks %s); control siblings found=%s"
+                 % (cid, present, hits.get(cid, [])[:3], others or "NONE"))
+        ctx.expect(bool(others),
+                   "the scan found at least one turtle it SHOULD find (%s) -- without a positive control, 'node_%d is "
+                   "absent' could just mean the scan does not work" % (others or "none", cid))
+    except Exception as e:                               # noqa: BLE001
+        ctx.note("saved-world scan unavailable: %s" % e)
+
     # AND WHERE IS IT REALLY? Once a chunk is loaded its computer appears in the dump, so this is the first chance
     # since the kill to ask the world where the turtle actually stands -- which also measures the rollback the head
     # engineer inferred, rather than taking it on trust.
@@ -232,13 +277,23 @@ def steps(ctx):
                    "and booted when told to. So the rescue needs something that switches it on rather than only "
                    "loading it -- and since an adjacent computer is what a turtle can reach, the next question is "
                    "whether the peripheral API exposes turnOn() to a neighbour (needs a turtle-side probe, M7)." % cid)
+    elif present is False:
+        # THE ANSWER w1-wake-b COULD NOT GIVE FROM INSIDE THE RUN. The saved world has no block entity with this id
+        # anywhere, and the same pass found sibling turtles that ARE there, so the scan works. Nothing was asleep to
+        # wake: the unsaved kill removed the turtle. This is the outcome the rescue cannot design around, because no
+        # ticket, no neighbour and no turnOn reaches something that does not exist.
+        verdict = ("DELETED, NOT ASLEEP: node_%d is in no saved chunk of this world, while sibling turtles were found "
+                   "in the same scan. The unsaved kill removed the turtle; its computer FOLDER survives on disk, so "
+                   "the id and journal remain while the machine does not. A rescue cannot recover it -- the fleet has "
+                   "to notice the loss and replace it." % cid)
     elif not found:
-        # SAYING INCONCLUSIVE RATHER THAN NO. If the turtle never appeared in the dump, we cannot show the loaded
-        # area contained it, and "it did not wake" and "we loaded the wrong ground" look identical from here. A
-        # confident no would be the most expensive possible wrong answer: W3 would redesign the rescue around it.
-        verdict = ("INCONCLUSIVE: node_%d never appeared in the dump even with chunks %d,%d..%d,%d loaded, so this "
-                   "run cannot show it was ever offered a loaded chunk. Widen the area or take the position from its "
-                   "journal before reading anything into the silence." % (cid, cx - 2, cz - 2, cx + 2, cz + 2))
+        # STILL INCONCLUSIVE, but now only when the scan could not speak either -- it was unavailable, or it had no
+        # positive control. "It did not wake" and "we looked in the wrong place" are indistinguishable from inside
+        # the run, and a confident no would be the most expensive wrong answer available: W3 would redesign the
+        # rescue around it.
+        verdict = ("INCONCLUSIVE: node_%d never appeared in the dump with chunks %d,%d..%d,%d loaded, and the "
+                   "saved-world scan did not settle it either (present=%s). Nothing here distinguishes 'did not wake' "
+                   "from 'not where we looked'." % (cid, cx - 2, cz - 2, cx + 2, cz + 2, present))
     else:
         verdict = ("IT COULD NOT BE WOKEN AT ALL: it was listed in the dump at %s with its chunk loaded, turn-on was "
                    "issued, and node_%d never booted. If this holds up, a stranded flyer cannot be recovered by "

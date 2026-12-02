@@ -20,20 +20,30 @@ import zlib
 
 import argparse
 
-_ap = argparse.ArgumentParser(description="Find which saved chunks hold a given ComputerCraft computer id.")
-_ap.add_argument("world", help="path to a saved world folder (the one containing region/)")
-_ap.add_argument("ids", help="comma-separated computer ids to look for, e.g. 183,179,181,182")
-_ap.add_argument("--lane-z-chunk", type=int, default=None, help="print LastUpdate for chunks at this z-chunk")
-_ap.add_argument("--lane-x-chunks", default="8:30", help="x-chunk range for --lane-z-chunk, as first:last")
-_a = _ap.parse_args()
-
-WORLD = _a.world
-WANT = set(int(s) for s in _a.ids.split(",") if s.strip())
-LANE_Z_CHUNK = _a.lane_z_chunk
-LANE_X_CHUNKS = range(*(int(v) for v in _a.lane_x_chunks.split(":")))
-
 CID = b"\x03\x00\x0aComputerId"
 LAST = b"\x04\x00\x0aLastUpdate"
+
+# NOTHING AT IMPORT TIME BUT THE CONSTANTS AND chunks_of. A scenario imports this module to reuse the one definition
+# of the byte pattern and the region reader, and a module that parsed argv on import would blow up the moment it was
+# imported by anything with its own arguments -- silently, if the caller wrapped the import in a try.
+WORLD = None
+WANT = set()
+LANE_Z_CHUNK = None
+LANE_X_CHUNKS = range(8, 30)
+
+
+def _parse_args():
+    global WORLD, WANT, LANE_Z_CHUNK, LANE_X_CHUNKS
+    ap = argparse.ArgumentParser(description="Find which saved chunks hold a given ComputerCraft computer id.")
+    ap.add_argument("world", help="path to a saved world folder (the one containing region/)")
+    ap.add_argument("ids", help="comma-separated computer ids to look for, e.g. 183,179,181,182")
+    ap.add_argument("--lane-z-chunk", type=int, default=None, help="print LastUpdate for chunks at this z-chunk")
+    ap.add_argument("--lane-x-chunks", default="8:30", help="x-chunk range for --lane-z-chunk, as first:last")
+    a = ap.parse_args()
+    WORLD = a.world
+    WANT = set(int(s) for s in a.ids.split(",") if s.strip())
+    LANE_Z_CHUNK = a.lane_z_chunk
+    LANE_X_CHUNKS = range(*(int(v) for v in a.lane_x_chunks.split(":")))
 
 
 def chunks_of(path):
@@ -95,4 +105,5 @@ def main():
 
 
 if __name__ == "__main__":
+    _parse_args()
     main()
