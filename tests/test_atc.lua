@@ -907,6 +907,45 @@ return {
         assert_eq(dep2.ok, false, "and still after it asks again (" .. tostring(dep2.why) .. ")")
     end,
 
+    -- T2 shakeout-24h-d, 2026-12-02: node_230, rebooted out in the tunnel, stood at the shaft's foot asking for its climb.
+    -- A departure waited for the cell it stood in, a miner waited behind that departure, and node_230 was held back
+    -- "after" the miner: a circle of three, 50 departures behind it, to the end of the run. One whose path another
+    -- waits for is in the way whatever it waits for: fairness never holds it back.
+    ["a walker whose cell a departure waits for is not held back by one waiting behind that departure"] = function(assert_eq)
+        local core, st, t = live()
+        local foot = { x = 144, y = 60, z = -2813 }
+        local function walker(at) return core.handle(st, "w", { op = "request", route = { "DH", "W1" },
+            path = { foot }, pathKind = "back", pathStanding = true }, at) end
+        local function dep(at) return core.handle(st, "d", { op = "request", route = { "S1", "J1", "W1", "DH" },
+            path = { foot, { x = 190, y = 60, z = -2813 } }, pathKind = "out" }, at) end
+        local function miner(at) return core.handle(st, "m", { op = "request", route = { "S1", "J1", "W1" } }, at) end
+        core.handle(st, "o", { op = "enter", sec = "J1" }, t)                  -- the departure and the miner wait first
+        dep(t + 100); miner(t + 200)
+        core.handle(st, "o", { op = "enter", sec = "W1" }, t + 250)
+        local first = walker(t + 300)                                        -- newest of the three, and busy: it stands
+        core.handle(st, "o", { op = "leave", sec = "W1" }, t + 350)
+        core.handle(st, "o", { op = "leave", sec = "J1" }, t + 360)
+        local d2, m2 = dep(t + 2100), miner(t + 2200)
+        local climb = walker(t + 2300)
+        assert_eq(first.ok, false, "the walker waits while W1 is taken (" .. tostring(first.why) .. ")")
+        assert_eq(d2.ok, false, "the departure waits for the walker's cell (" .. tostring(d2.why) .. ")")
+        assert_eq(d2.why, "busy at path of w", "by name")
+        assert_eq(m2.ok, false, "the miner waits behind the departure (" .. tostring(m2.why) .. ")")
+        assert_eq(m2.why, "after an older request", "by age")
+        assert_eq(climb.ok, true, "the walker climbs: the circle is open (" .. tostring(climb.why) .. ")")
+    end,
+
+    -- The other side: nobody waits for its cell, so it keeps its place in line.
+    ["a walker nobody's way out needs still waits for an older request"] = function(assert_eq)
+        local core, st, t = live()
+        local foot = { x = 144, y = 60, z = -2813 }
+        core.handle(st, "o", { op = "enter", sec = "J1" }, t)
+        core.handle(st, "m", { op = "request", route = { "S1", "J1", "W1" } }, t + 200)
+        local w = core.handle(st, "w", { op = "request", route = { "DH", "W1" }, path = { foot }, pathKind = "back",
+            pathStanding = true }, t + 300)
+        assert_eq(w.why, "after an older request", "it waits its turn (" .. tostring(w.why) .. ")")
+    end,
+
     -- T2 shakeout-payload-h: node_369 and node_377, on bay 2 row A's docks, waited "atc_wait: ... (... busy)" to the end
     -- of the run; the refusal named neither the section nor who held it (N2, in node_397's stale hold).
     ["a one-step refusal names the section and who holds it"] = function(assert_eq)

@@ -272,6 +272,18 @@ local function olderWaiterOverlaps(st, list, id, now, cur)
     return false
 end
 
+-- Another waiter needs a cell this turtle stands in or is to walk: it is in the way
+-- whatever it waits for, like one standing in a section (p.cur). Held back by age it
+-- closed a circle through a chain (T2 shakeout-24h-d, 2026-12-02): node_230 at the
+-- shaft's foot behind a miner, that miner behind a departure, the departure behind
+-- node_230's cell -- and 50 departures behind them to the end of the run.
+local function someoneWaitsForPathOf(st, id, now)
+    for _, w in pairs(st.waiting) do
+        if w.pathBlockedBy == id and now - w.at < 10000 then return true end
+    end
+    return false
+end
+
 -- One message from a turtle. Returns the reply payload.
 --   p.op     "request" | "enter" | "leave" | "cancel" | "report"
 --   p.sec    the section (enter, leave)
@@ -485,7 +497,8 @@ function core.handle(st, id, p, now)
         -- waits for: fairness never holds it back, only occupancy (routeFree) does.
         -- Held back, it closed circles through chains of waiters -- one in DH behind
         -- returns that were behind a request waiting for that DH (sim w3_side_atc).
-        if free and (p.cur ~= nil or partnerIn(st, id, p.group) or not olderWaiterOverlaps(st, list, id, now, p.cur)) then
+        if free and (p.cur ~= nil or partnerIn(st, id, p.group) or someoneWaitsForPathOf(st, id, now)
+           or not olderWaiterOverlaps(st, list, id, now, p.cur)) then
             local nrid = admit(st, id, list, p.cur, now, p.cur ~= nil)
             st.res[nrid].group = p.group
             st.res[nrid].path = path
