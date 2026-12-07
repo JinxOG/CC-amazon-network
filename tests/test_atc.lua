@@ -935,6 +935,57 @@ return {
         assert_eq(climb.ok, true, "the walker climbs: the circle is open (" .. tostring(climb.why) .. ")")
     end,
 
+    -- T2 shakeout-24h-e, 2026-12-03: the restart burst left two copies of node_223. One asked from R2 for R2..S1, the other
+    -- 5 ms later from R1. Asking anew dropped the first booking but left it in R1's line, where it had never stood: R1 was
+    -- held by a booking that no longer existed ("R1=?"), and no turtle came home through R1 again.
+    ["a booking dropped from a section it never entered leaves nothing in that section's line"] = function(assert_eq)
+        local core, st, t = live()
+        local function ghosts()
+            local g = {}
+            for s, q in pairs(st.q) do for _, k in ipairs(q) do if not st.res[k] then g[#g + 1] = s end end end
+            return table.concat(g, " ")
+        end
+        core.handle(st, "node_223", { op = "request", route = { "R2", "J2", "R1", "J1", "S1" }, cur = "R2" }, t)
+        core.handle(st, "node_223", { op = "request", route = { "R1", "J1", "S1" }, cur = "R1" }, t + 5)
+        local twin = ghosts()
+        core.ban(st, "node_223")
+        local back = core.handle(st, "node_228", { op = "request", route = { "ARR", "R5", "J5", "R4", "J4", "R3", "J3", "R2", "J2", "R1", "J1", "S1" } }, t + 1000)
+        local c2, st2, t2 = live()
+        st = st2
+        c2.handle(st2, "n", { op = "request", route = { "R2", "J2", "R1", "J1", "S1" }, cur = "R2" }, t2)
+        c2.handle(st2, "n", { op = "cancel", cur = "R1" }, t2 + 5000)            -- its enter for R1 was never counted
+        assert_eq(twin, "", "asked again from R1: nothing left in a line with no booking behind it")
+        assert_eq(back.ok, true, "a return through R1 is let in (" .. tostring(back.why) .. ")")
+        assert_eq(ghosts(), "", "a cancel from a section it never entered leaves nothing either")
+    end,
+
+    -- T2 shakeout-24h-e, 2026-12-03: node_237, a support rebooted in the arrivals tunnel, asked to walk back the way it
+    -- came. Each time the pair out ahead of it had walked past, the next pair out asked first and was let out along the same
+    -- cells: three pairs in a row, and node_237 never went (its delivery, node_220, boxed in ahead of it, could not turn).
+    -- A pair whose way out crosses the way back of an OLDER waiter waits for it, like a request for its sections.
+    ["a pair's way out waits for an older turtle waiting to walk back along it"] = function(assert_eq)
+        local core, st, t = live()
+        local tunnel = { { x = 196, y = 60, z = -2813 }, { x = 196, y = 60, z = -2770 } }
+        local back = { tunnel[2], tunnel[1] }
+        local function pair(d, sp, at)
+            core.handle(st, d, { op = "request", route = { "S1", "J1", "W1", "DH" }, group = d, pair = sp, path = tunnel, pathKind = "out" }, at)
+            return core.handle(st, sp, { op = "request", route = { "N1", "J1", "W1", "DH" }, group = d, pair = d, path = tunnel, pathKind = "out" }, at + 500)
+        end
+        local function walker(at) return core.handle(st, "w", { op = "request", route = {}, path = back, pathKind = "back" }, at) end
+        local first = pair("d1", "s1", t)
+        local w1 = walker(t + 1000)                                              -- behind the first pair: it waits
+        for _, x in ipairs({ "d1", "s1" }) do                                   -- the first pair is out of the base and past
+            core.handle(st, x, { op = "report", out = true, route = {}, onPath = true }, t + 2000)
+            core.handle(st, x, { op = "path", walked = 44 }, t + 2100)
+        end
+        local second = pair("d2", "s2", t + 2200)                               -- asks first, before the walker asks again
+        local w2 = walker(t + 3000)
+        assert_eq(first.ok, true, "the first pair goes out (" .. tostring(first.why) .. ")")
+        assert_eq(w1.ok, false, "the walker waits for it (" .. tostring(w1.why) .. ")")
+        assert_eq(second.ok, false, "the next pair waits for the older walker (" .. tostring(second.why) .. ")")
+        assert_eq(w2.ok, true, "the walker goes (" .. tostring(w2.why) .. ")")
+    end,
+
     -- The other side: nobody waits for its cell, so it keeps its place in line.
     ["a walker nobody's way out needs still waits for an older request"] = function(assert_eq)
         local core, st, t = live()

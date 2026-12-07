@@ -80,13 +80,17 @@ local function newRid(st)
     return st.nextRid
 end
 
+-- keep: the section it stands in, kept only if it had ENTERED it. Else the booking goes from
+-- every line, that one too: left in a line it never stood in, with its booking gone, it held
+-- that section for good (T2 shakeout-24h-e: "R1=?", after two copies of node_223 asked).
 local function drop(st, rid, keep)
     local r = st.res[rid]
     if not r then return end
+    if keep and not r.entered[keep] then keep = nil end
     for _, s in ipairs(r.list) do
         if s ~= keep then removeFrom(queue(st, s), rid) end
     end
-    if keep and r.entered[keep] then
+    if keep then
         r.list = { keep }
     else
         st.res[rid] = nil
@@ -284,6 +288,25 @@ local function someoneWaitsForPathOf(st, id, now)
     return false
 end
 
+-- An OLDER waiter that will walk the other way along one of this path's cells, or nil: this path
+-- waits for it, as a request waits for an older one wanting its sections (T2 shakeout-24h-e: node_237,
+-- waiting to walk back down the arrivals tunnel, was passed by three pairs out in a row). Not one
+-- that waits for THIS turtle's path, nor one of its own party, nor half a pair alone.
+local function olderPathWaiter(st, path, id, group, since, now)
+    if not path then return nil end
+    for other, w in pairs(st.waiting) do
+        local x = w.pathX
+        if other ~= id and x and w.since < since and now - w.at < 10000 and w.pathBlockedBy ~= id
+           and not (group ~= nil and w.group == group) and not (path.kind and x.kind and path.kind == x.kind)
+           and not (w.pair and not (st.waiting[w.pair] and now - (st.waiting[w.pair].at or 0) <= CFG.PAIR_FRESH_MS)) then
+            for _, key in ipairs(x.list) do
+                if path.set[key] then return other end
+            end
+        end
+    end
+    return nil
+end
+
 -- One message from a turtle. Returns the reply payload.
 --   p.op     "request" | "enter" | "leave" | "cancel" | "report"
 --   p.sec    the section (enter, leave)
@@ -472,6 +495,11 @@ function core.handle(st, id, p, now)
             if c1 then free1, b1 = false, "path of " .. tostring(c1) end
             local c2 = free2 and pathClash(st, path2, p.pair, pw.group)
             if c2 then free2, b2 = false, "path of " .. tostring(c2) end
+            st.waiting[id].pathX = path1
+            local since = math.min(st.waiting[id].since, pw.since or st.waiting[id].since)
+            local o = free1 and free2 and (olderPathWaiter(st, path1, id, p.group, since, now)
+                or olderPathWaiter(st, path2, p.pair, pw.group, since, now))
+            if o then free2, b2 = false, "the way of an older request (" .. tostring(o) .. ")" end
             if free1 and free2 then
                 local nrid = admit(st, id, list, p.cur, now, p.cur ~= nil)
                 st.res[nrid].group = p.group
@@ -497,8 +525,9 @@ function core.handle(st, id, p, now)
         -- waits for: fairness never holds it back, only occupancy (routeFree) does.
         -- Held back, it closed circles through chains of waiters -- one in DH behind
         -- returns that were behind a request waiting for that DH (sim w3_side_atc).
+        local since0 = st.waiting[id] and st.waiting[id].since or now
         if free and (p.cur ~= nil or partnerIn(st, id, p.group) or someoneWaitsForPathOf(st, id, now)
-           or not olderWaiterOverlaps(st, list, id, now, p.cur)) then
+           or (not olderWaiterOverlaps(st, list, id, now, p.cur) and not olderPathWaiter(st, path, id, p.group, since0, now))) then
             local nrid = admit(st, id, list, p.cur, now, p.cur ~= nil)
             st.res[nrid].group = p.group
             st.res[nrid].path = path
@@ -518,8 +547,8 @@ function core.handle(st, id, p, now)
                              path = { list = { k0 }, set = { [k0] = true }, done = 0, kind = path.kind } }
         end
         local w = st.waiting[id]
-        if not w then st.waiting[id] = { since = now, at = now, list = list, group = p.group, pathBlockedBy = clash or nil }
-        else w.at, w.list, w.group, w.pathBlockedBy = now, list, p.group, clash or nil end
+        if not w then st.waiting[id] = { since = now, at = now, list = list, group = p.group, pathBlockedBy = clash or nil, pathX = path }
+        else w.at, w.list, w.group, w.pathBlockedBy, w.pathX = now, list, p.group, clash or nil, path end
         return withPlace(st, id, now, { ok = false, why = free and "after an older request" or ("busy at " .. tostring(busyAt)) })
     end
 
