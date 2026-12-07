@@ -291,7 +291,9 @@ end
 -- An OLDER waiter that will walk the other way along one of this path's cells, or nil: this path
 -- waits for it, as a request waits for an older one wanting its sections (T2 shakeout-24h-e: node_237,
 -- waiting to walk back down the arrivals tunnel, was passed by three pairs out in a row). Not one
--- that waits for THIS turtle's path, nor one of its own party, nor half a pair alone.
+-- that waits for THIS turtle's path, nor one of its own party, nor half a pair alone. A turtle
+-- STANDING on its path (p.pathStanding) is never held back by it: it is in the way whatever it waits
+-- for (sim w3_walker_behind_miners: a walker in the tunnel gave way to a pair waiting for J1, 12 min).
 local function olderPathWaiter(st, path, id, group, since, now)
     if not path then return nil end
     for other, w in pairs(st.waiting) do
@@ -527,7 +529,7 @@ function core.handle(st, id, p, now)
         -- returns that were behind a request waiting for that DH (sim w3_side_atc).
         local since0 = st.waiting[id] and st.waiting[id].since or now
         if free and (p.cur ~= nil or partnerIn(st, id, p.group) or someoneWaitsForPathOf(st, id, now)
-           or (not olderWaiterOverlaps(st, list, id, now, p.cur) and not olderPathWaiter(st, path, id, p.group, since0, now))) then
+           or (not olderWaiterOverlaps(st, list, id, now, p.cur) and (p.pathStanding or not olderPathWaiter(st, path, id, p.group, since0, now)))) then
             local nrid = admit(st, id, list, p.cur, now, p.cur ~= nil)
             st.res[nrid].group = p.group
             st.res[nrid].path = path

@@ -986,6 +986,21 @@ return {
         assert_eq(w2.ok, true, "the walker goes (" .. tostring(w2.why) .. ")")
     end,
 
+    -- Sim w3_walker_behind_miners on the first cut of the rule above (2026-12-07): the walker, rebooted out in the tunnel and
+    -- STANDING on its way back, gave way to an older pair waiting for J1. The pair could not have passed it there anyway; it
+    -- waited 12 min. A turtle standing on its path is in the way whatever it waits for: no older request holds it back.
+    ["a walker standing on its way back is not held back by an older pair waiting for a section"] = function(assert_eq)
+        local core, st, t = live()
+        local tunnel = { { x = 196, y = 60, z = -2813 }, { x = 196, y = 60, z = -2770 } }
+        core.handle(st, "o", { op = "enter", sec = "J1" }, t)
+        core.handle(st, "d2", { op = "request", route = { "S1", "J1", "W1", "DH" }, group = "d2", pair = "s2", path = tunnel, pathKind = "out" }, t + 100)
+        local p = core.handle(st, "s2", { op = "request", route = { "N1", "J1", "W1", "DH" }, group = "d2", pair = "d2", path = tunnel, pathKind = "out" }, t + 600)
+        local w = core.handle(st, "w", { op = "request", route = {}, path = { { x = 196, y = 60, z = -2790 }, tunnel[1] },
+            pathKind = "back", pathStanding = true }, t + 1000)
+        assert_eq(p.ok, false, "the pair waits for J1 (" .. tostring(p.why) .. ")")
+        assert_eq(w.ok, true, "the walker standing in the tunnel goes (" .. tostring(w.why) .. ")")
+    end,
+
     -- The other side: nobody waits for its cell, so it keeps its place in line.
     ["a walker nobody's way out needs still waits for an older request"] = function(assert_eq)
         local core, st, t = live()
